@@ -1440,7 +1440,7 @@ static int replay_extent_free(struct super_block *sb, struct jrn_extent_free *re
 	briefs_free_blocks_range(bsi, phys_start, length);
 
 	pr_debug("briefs: replay freed %llu data blocks at phys=%llu for ino=%llu\n",
-		 length, phys_start, rec->ino);
+		 length, phys_start, le64_to_cpu(rec->ino));
 	return 0;
 }
 
