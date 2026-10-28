@@ -1030,15 +1030,22 @@ int briefs_trie_lookup(struct super_block *sb, struct briefs_inode *di,
 			/* Pure leaf where we need an INTERM.  Check full name. */
 			char *ename = trie_node_name(kbh->b_data, knode);
 			int elen = trie_node_name_len(knode) - 2;
+			bool match;
 
-			brelse(kbh);
-			brelse(cbh);
-			if (elen == name_len && memcmp(ename, name, name_len) == 0) {
+			/*
+			 * Read the name and the inode/type out of the pinned
+			 * buffer before releasing it; both ename and knode point
+			 * into kbh->b_data.
+			 */
+			match = elen == name_len &&
+				memcmp(ename, name, name_len) == 0;
+			if (match) {
 				*found_ino = trie_node_inode(knode);
 				*found_type = TRIE_NODE_FTYPE(knode);
-				return 0;
 			}
-			return -ENOENT;
+			brelse(kbh);
+			brelse(cbh);
+			return match ? 0 : -ENOENT;
 		}
 
 		/* Descend: the child page becomes the next level's cur page.
@@ -1422,23 +1429,18 @@ int briefs_trie_update_entry(struct super_block *sb, struct briefs_inode *di,
 		}
 
 		if (!(cnode->node_type & NODE_TYPE_INTERM)) {
-			/* Pure leaf where we need an INTERM. */
-			char *ename = trie_node_name(cbh->b_data, cnode);
-			int elen = trie_node_name_len(cnode) - 2;
-
+			/*
+			 * A pure leaf occupies the exact full name.  To replace it
+			 * with a new entry, the caller must split or remove the old
+			 * one first; this update path only handles cases where the
+			 * trie already has internal nodes for each byte.  Report
+			 * ENOENT so the caller falls back to remove+insert.
+			 *
+			 * The old code compared the stored name here after
+			 * brelse(cbh); the result was discarded (both paths
+			 * returned -ENOENT), so drop the dead read entirely.
+			 */
 			brelse(cbh);
-			if (elen == (int)name_len &&
-			    memcmp(ename, name, name_len) == 0) {
-				/*
-				 * A pure leaf occupies the exact full name.  To
-				 * replace it with a new entry, the caller must split
-				 * or remove the old one first; this update path only
-				 * handles cases where the trie already has internal
-				 * nodes for each byte.  Report ENOENT so the caller
-				 * falls back to remove+insert.
-				 */
-				return -ENOENT;
-			}
 			return -ENOENT;
 		}
 
