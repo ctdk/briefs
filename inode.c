@@ -403,6 +403,12 @@ int briefs_persist_disk_inode(struct super_block *sb, u64 ino,
 	if (!buffer_uptodate(bh)) {
 		unlock_buffer(bh);
 		briefs_check_meta_write_error(bh);
+		/*
+		 * Feed the write error to the errors= policy, as
+		 * briefs_write_inode() does.  This function has no inode to
+		 * mark AS_EIO; the -EIO return already tells callers that care.
+		 */
+		briefs_handle_meta_write_error(sb, "persist disk inode");
 		ret = -EIO;
 		goto out_release;
 	}
