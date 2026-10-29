@@ -2452,6 +2452,12 @@ static int replay_reconcile_nlinks(struct super_block *sb)
 		if (!replay_inode_allocated(bsi, ino))
 			continue;
 
+		/*
+		 * This pass is best-effort repair, not record application: a
+		 * read failure leaves the on-disk nlinks unpatched and still
+		 * mounts, matching the walk-failure branch below.  Do not turn
+		 * this into a mount abort.
+		 */
 		bh = briefs_read_inode_block(sb, ino, &di);
 		if (IS_ERR(bh)) {
 			pr_warn("briefs: nlink reconcile: can't read inode %llu (skip)\n",
@@ -2534,6 +2540,7 @@ static int replay_reconcile_nlinks(struct super_block *sb)
 		if (!replay_inode_allocated(bsi, ino))
 			continue;
 
+		/* Same best-effort read policy as pass 3a. */
 		bh = briefs_read_inode_block(sb, ino, &di);
 		if (IS_ERR(bh))
 			continue;
