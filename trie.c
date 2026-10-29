@@ -112,7 +112,8 @@ void trie_free_list_destroy(struct super_block *sb,
  * Name pointer for a node slot.  The 2-byte length prefix lives at (base - 2);
  * the name bytes follow it.
  */
-static inline char *trie_node_name(void *page_base, struct briefs_trie_node *node)
+static inline char *trie_node_name(void *page_base,
+				   const struct briefs_trie_node *node)
 {
 	return (char *)TRIE_NODE_NAME_BASE(page_base, node);
 }
