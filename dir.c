@@ -1202,6 +1202,32 @@ static int briefs_rename_touch_moved(struct inode *inode)
 }
 
 /*
+ * briefs_rename_restore_target - re-add a replaced target after a failure.
+ *
+ * briefs_rename_replace_target() removed the destination entry; put it back
+ * with the inode the dentry still references and journal the compensating
+ * add.  A re-add failure is ignored, matching the historical rollback.
+ */
+static void briefs_rename_restore_target(struct inode *new_dir,
+					 struct dentry *new_dentry,
+					 struct briefs_sb_info *bsi,
+					 bool target_removed,
+					 u8 old_target_ftype)
+{
+	u64 target_ino;
+
+	if (!target_removed)
+		return;
+
+	target_ino = new_dentry->d_inode ? new_dentry->d_inode->i_ino : 0;
+	if (briefs_add_dir_entry(new_dir, new_dentry->d_name.name,
+				 new_dentry->d_name.len, target_ino,
+				 old_target_ftype) == 0)
+		briefs_journal_dir_add(bsi->journal, new_dir->i_ino, target_ino,
+				       new_dentry, old_target_ftype);
+}
+
+/*
  * briefs_rename_whiteout - RENAME_WHITEOUT with the in-place repoint ordering
  * from ext4 commit 6b4b8e6b4ad8 ("ext4: fix bug for rename with RENAME_WHITEOUT")
  * so the source cannot be lost under ENOSPC.
@@ -1393,15 +1419,8 @@ fail_whiteout_inode:
 	briefs_create_abort(old_dir->i_sb, old_dir, whiteout_inode, NULL, false);
 	whiteout_inode = NULL;
 fail_target:
-	if (target_removed) {
-		if (briefs_add_dir_entry(new_dir, new_dentry->d_name.name,
-					 new_dentry->d_name.len,
-					 new_dentry->d_inode ? new_dentry->d_inode->i_ino : 0,
-					 old_target_ftype) == 0)
-			briefs_journal_dir_add(bsi->journal, new_dir->i_ino,
-					       new_dentry->d_inode ? new_dentry->d_inode->i_ino : 0,
-					       new_dentry, old_target_ftype);
-	}
+	briefs_rename_restore_target(new_dir, new_dentry, bsi,
+				     target_removed, old_target_ftype);
 	return ret;
 }
 
