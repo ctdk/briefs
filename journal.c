@@ -892,6 +892,25 @@ int briefs_journal_write_record(struct briefs_journal *j, enum journal_record_ty
 }
 
 /*
+ * journal_refresh_free_counts - copy the allocator free counts into the
+ * in-memory superblock.
+ *
+ * The allocator bitmaps are authoritative; the superblock's cached counts must
+ * agree whenever it is checkpointed or persisted, or fsck reports a free-count
+ * mismatch.  No-op before the sb_info is attached.
+ */
+static void journal_refresh_free_counts(struct briefs_journal *j)
+{
+	struct briefs_sb_info *bsi = j->vfs_sb->s_fs_info;
+
+	if (!bsi)
+		return;
+
+	j->sb->free_data_blocks = cpu_to_le64(bsi->alloc.free_count);
+	j->sb->free_inodes = cpu_to_le64(bsi->inode_alloc.free_count);
+}
+
+/*
  * briefs_journal_retire_locked - write a checkpoint record at the reserved
  * j->checkpoint_block and advance journal_log_start/journal_log_end to
  * @retire_pos, the durable boundary captured by the caller (never a live
@@ -910,7 +929,6 @@ int briefs_journal_write_record(struct briefs_journal *j, enum journal_record_ty
 static int briefs_journal_retire_locked(struct briefs_journal *j,
 					u64 retire_pos, u64 retire_count)
 {
-	struct briefs_sb_info *bsi;
 	struct jrn_checkpoint cp;
 	unsigned char *cp_buf;
 	struct journal_record_hdr *rec_hdr;
@@ -920,11 +938,7 @@ static int briefs_journal_retire_locked(struct briefs_journal *j,
 
 	/* Refresh superblock free counts from the authoritative allocator
 	 * state before writing the checkpoint. */
-	bsi = j->vfs_sb->s_fs_info;
-	if (bsi) {
-		j->sb->free_data_blocks = cpu_to_le64(bsi->alloc.free_count);
-		j->sb->free_inodes = cpu_to_le64(bsi->inode_alloc.free_count);
-	}
+	journal_refresh_free_counts(j);
 
 	/* Create checkpoint record */
 	memset(&cp, 0, sizeof(cp));
@@ -1565,13 +1579,7 @@ int briefs_journal_sync_superblock(struct briefs_journal *j)
 	 * persist keeps the superblock consistent with the bitmap.  This mirrors
 	 * the refresh already done in briefs_journal_replay() and checkpoint().
 	 */
-	{
-		struct briefs_sb_info *bsi = vfs_sb->s_fs_info;
-		if (bsi) {
-			j->sb->free_data_blocks = cpu_to_le64(bsi->alloc.free_count);
-			j->sb->free_inodes = cpu_to_le64(bsi->inode_alloc.free_count);
-		}
-	}
+	journal_refresh_free_counts(j);
 
 	disk_sb->checkpoint_seq = j->sb->checkpoint_seq;
 	disk_sb->journal_log_start = j->sb->journal_log_start;
@@ -2786,13 +2794,7 @@ int briefs_journal_replay(struct briefs_journal *j) {
 	 * allocator state into the superblock so the clean checkpoint reflects
 	 * the true free space.
 	 */
-	{
-		struct briefs_sb_info *bsi = j->vfs_sb->s_fs_info;
-		if (bsi) {
-			j->sb->free_data_blocks = cpu_to_le64(bsi->alloc.free_count);
-			j->sb->free_inodes = cpu_to_le64(bsi->inode_alloc.free_count);
-		}
-	}
+	journal_refresh_free_counts(j);
 
 	/* Persist the clean superblock so a second crash skips replay. */
 	{
