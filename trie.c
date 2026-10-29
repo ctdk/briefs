@@ -963,6 +963,23 @@ void briefs_trie_prefetch_ino_async(struct super_block *sb, u64 ino)
 }
 
 /*
+ * trie_node_name_eq - does @node's stored name equal @name?
+ *
+ * trie_node_name() points into @bh->b_data and trie_node_name_len() counts
+ * the 2-byte length prefix, so the caller must hold @bh pinned across this
+ * call.
+ */
+static bool trie_node_name_eq(const struct buffer_head *bh,
+			      const struct briefs_trie_node *node,
+			      const char *name, size_t name_len)
+{
+	const void *ename = trie_node_name(bh->b_data, node);
+	int elen = trie_node_name_len(node) - 2;
+
+	return elen == (int)name_len && memcmp(ename, name, name_len) == 0;
+}
+
+/*
  * briefs_trie_lookup - find an entry by name in the directory trie.
  */
 int briefs_trie_lookup(struct super_block *sb, struct briefs_inode *di,
@@ -1009,17 +1026,13 @@ int briefs_trie_lookup(struct super_block *sb, struct briefs_inode *di,
 		}
 
 		if (pos == name_len - 1) {
-			if (TRIE_IS_LEAF(knode)) {
-				char *ename = trie_node_name(kbh->b_data, knode);
-				int elen = trie_node_name_len(knode) - 2;
-
-				if (elen == name_len && memcmp(ename, name, name_len) == 0) {
-					*found_ino = trie_node_inode(knode);
-					*found_type = TRIE_NODE_FTYPE(knode);
-					brelse(kbh);
-					brelse(cbh);
-					return 0;
-				}
+			if (TRIE_IS_LEAF(knode) &&
+			    trie_node_name_eq(kbh, knode, name, name_len)) {
+				*found_ino = trie_node_inode(knode);
+				*found_type = TRIE_NODE_FTYPE(knode);
+				brelse(kbh);
+				brelse(cbh);
+				return 0;
 			}
 			brelse(kbh);
 			brelse(cbh);
@@ -1028,17 +1041,9 @@ int briefs_trie_lookup(struct super_block *sb, struct briefs_inode *di,
 
 		if (!(knode->node_type & NODE_TYPE_INTERM)) {
 			/* Pure leaf where we need an INTERM.  Check full name. */
-			char *ename = trie_node_name(kbh->b_data, knode);
-			int elen = trie_node_name_len(knode) - 2;
-			bool match;
+			bool match = trie_node_name_eq(kbh, knode, name,
+						       name_len);
 
-			/*
-			 * Read the name and the inode/type out of the pinned
-			 * buffer before releasing it; both ename and knode point
-			 * into kbh->b_data.
-			 */
-			match = elen == name_len &&
-				memcmp(ename, name, name_len) == 0;
 			if (match) {
 				*found_ino = trie_node_inode(knode);
 				*found_type = TRIE_NODE_FTYPE(knode);
@@ -1262,14 +1267,10 @@ int briefs_trie_insert(struct super_block *sb, struct briefs_inode *di,
 					return -EIO;
 
 				if (cnode->node_type & NODE_TYPE_INTERM) {
-					if (cnode->node_type & NODE_STATUS_LEAF) {
-						char *ename = trie_node_name(cbh->b_data, cnode);
-						int elen = trie_node_name_len(cnode) - 2;
-						if (elen == name_len &&
-						    memcmp(ename, name, name_len) == 0) {
-							brelse(cbh);
-							return -EEXIST;
-						}
+					if ((cnode->node_type & NODE_STATUS_LEAF) &&
+					    trie_node_name_eq(cbh, cnode, name, name_len)) {
+						brelse(cbh);
+						return -EEXIST;
 					}
 
 					/*
@@ -1302,14 +1303,9 @@ int briefs_trie_insert(struct super_block *sb, struct briefs_inode *di,
 				}
 
 				/* Existing pure leaf.  Check duplicate then split. */
-				{
-					char *ename = trie_node_name(cbh->b_data, cnode);
-					int elen = trie_node_name_len(cnode) - 2;
-					if (elen == name_len &&
-					    memcmp(ename, name, name_len) == 0) {
-						brelse(cbh);
-						return -EEXIST;
-					}
+				if (trie_node_name_eq(cbh, cnode, name, name_len)) {
+					brelse(cbh);
+					return -EEXIST;
 				}
 				brelse(cbh);
 
@@ -1411,18 +1407,13 @@ int briefs_trie_update_entry(struct super_block *sb, struct briefs_inode *di,
 			return -EIO;
 
 		if (pos == name_len - 1) {
-			if (TRIE_IS_LEAF(cnode)) {
-				char *ename = trie_node_name(cbh->b_data, cnode);
-				int elen = trie_node_name_len(cnode) - 2;
-
-				if (elen == (int)name_len &&
-				    memcmp(ename, name, name_len) == 0) {
-					trie_node_set_inode(cnode, new_ino);
-					TRIE_SET_FTYPE(cnode, new_type);
-					briefs_mark_buffer_dirty(cbh, sb);
-					brelse(cbh);
-					return 0;
-				}
+			if (TRIE_IS_LEAF(cnode) &&
+			    trie_node_name_eq(cbh, cnode, name, name_len)) {
+				trie_node_set_inode(cnode, new_ino);
+				TRIE_SET_FTYPE(cnode, new_type);
+				briefs_mark_buffer_dirty(cbh, sb);
+				brelse(cbh);
+				return 0;
 			}
 			brelse(cbh);
 			return -ENOENT;
