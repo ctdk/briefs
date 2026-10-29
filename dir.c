@@ -66,6 +66,18 @@ static int briefs_dir_sync(struct inode *dir)
 	return briefs_order_flush(dir->i_sb);
 }
 
+/*
+ * briefs_rename_sync_dirs - flush the directories involved in a rename.
+ */
+static int briefs_rename_sync_dirs(struct inode *old_dir, struct inode *new_dir)
+{
+	int ret = briefs_dir_sync(old_dir);
+
+	if (ret == 0 && old_dir != new_dir)
+		ret = briefs_dir_sync(new_dir);
+	return ret;
+}
+
 /* briefs_readdir - enumerate directory contents
  *
  * Offset scheme (mirrors libfs simple_offset so telldir/seekdir round-trip):
@@ -965,10 +977,7 @@ static int briefs_rename_exchange(struct inode *old_dir, struct dentry *old_dent
 		if (ret) goto fail;
 	}
 
-	ret = briefs_dir_sync(old_dir);
-	if (ret == 0 && cross)
-		ret = briefs_dir_sync(new_dir);
-	return ret;
+	return briefs_rename_sync_dirs(old_dir, new_dir);
 
 fail:
 	/* Restore the pre-swap entries (idempotent: remove whatever sits at each
@@ -1168,6 +1177,31 @@ static void briefs_rename_restore_parent(struct inode *old_dir,
 }
 
 /*
+ * briefs_rename_touch_moved - advance and journal the moved inode's ctime.
+ *
+ * Renaming changes which directory entry points at @inode, so its ctime must
+ * advance (POSIX; generic/003 ctime check).  Set the VFS time, mirror it into
+ * the on-disk inode, persist, and journal a full snapshot so a crash recovers
+ * the new ctime.
+ */
+static int briefs_rename_touch_moved(struct inode *inode)
+{
+	struct briefs_inode_info *binfo = briefs_i(inode);
+	struct timespec64 now = current_time(inode);
+	int ret;
+
+	inode->i_ctime_sec = now.tv_sec;
+	inode->i_ctime_nsec = now.tv_nsec;
+	briefs_sync_inode_times(inode, &binfo->disk_inode);
+	ret = briefs_persist_and_journal_inode(inode->i_sb, inode,
+					       &binfo->disk_inode, false);
+	if (ret)
+		return ret;
+	mark_inode_dirty(inode);
+	return 0;
+}
+
+/*
  * briefs_rename_whiteout - RENAME_WHITEOUT with the in-place repoint ordering
  * from ext4 commit 6b4b8e6b4ad8 ("ext4: fix bug for rename with RENAME_WHITEOUT")
  * so the source cannot be lost under ENOSPC.
@@ -1304,19 +1338,9 @@ static int briefs_rename_whiteout(struct mnt_idmap *idmap,
 	}
 
 	/* Renaming moves which entry points at @inode, so its ctime advances. */
-	{
-		struct briefs_inode_info *minfo = briefs_i(inode);
-		struct timespec64 now = current_time(inode);
-
-		inode->i_ctime_sec = now.tv_sec;
-		inode->i_ctime_nsec = now.tv_nsec;
-		briefs_sync_inode_times(inode, &minfo->disk_inode);
-		ret = briefs_persist_and_journal_inode(inode->i_sb, inode,
-						       &minfo->disk_inode, false);
-		if (ret)
-			goto fail;
-		mark_inode_dirty(inode);
-	}
+	ret = briefs_rename_touch_moved(inode);
+	if (ret)
+		goto fail;
 
 	/* Parent-dir mtime/size for the new whiteout entry at the old name. */
 	{
@@ -1331,10 +1355,7 @@ static int briefs_rename_whiteout(struct mnt_idmap *idmap,
 	}
 
 	pr_debug("briefs: renamed (whiteout) %pd -> %pd\n", old_dentry, new_dentry);
-	ret = briefs_dir_sync(old_dir);
-	if (ret == 0 && old_dir != new_dir)
-		ret = briefs_dir_sync(new_dir);
-	return ret;
+	return briefs_rename_sync_dirs(old_dir, new_dir);
 
 fail:
 	/* Undo in reverse order.  Restore the old entry to the source IN PLACE
@@ -1497,26 +1518,12 @@ int briefs_rename(struct mnt_idmap *idmap, struct inode *old_dir, struct dentry 
 	 * VFS time, mirror it into the on-disk inode, persist, and journal a full
 	 * snapshot so a crash recovers the new ctime.  briefs_update_parent_dir
 	 * above handled the directory mtimes; the inode itself still needs this. */
-	{
-		struct briefs_inode_info *minfo = briefs_i(inode);
-		struct timespec64 now;
-
-		now = current_time(inode);
-		inode->i_ctime_sec = now.tv_sec;
-		inode->i_ctime_nsec = now.tv_nsec;
-		briefs_sync_inode_times(inode, &minfo->disk_inode);
-		ret = briefs_persist_and_journal_inode(inode->i_sb, inode,
-						       &minfo->disk_inode, false);
-		if (ret)
-			goto fail;
-		mark_inode_dirty(inode);
-	}
+	ret = briefs_rename_touch_moved(inode);
+	if (ret)
+		goto fail;
 
 	pr_debug("briefs: renamed %pd -> %pd\n", old_dentry, new_dentry);
-	ret = briefs_dir_sync(old_dir);
-	if (ret == 0 && old_dir != new_dir)
-		ret = briefs_dir_sync(new_dir);
-	return ret;
+	return briefs_rename_sync_dirs(old_dir, new_dir);
 
 fail:
 	/* Restore cross-directory nlink and parent_inode state. */
