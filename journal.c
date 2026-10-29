@@ -378,6 +378,40 @@ int briefs_journal_flush_owned(struct briefs_journal *j)
 }
 
 /*
+ * journal_advance_write_pos_locked - step write_pos past the block just
+ * flushed, skipping the reserved checkpoint block.
+ *
+ * write_count is the monotonic ring-step count used to order commits across
+ * wrap-around, so the skipped checkpoint step counts too.
+ */
+static void journal_advance_write_pos_locked(struct briefs_journal *j)
+{
+	j->write_pos = briefs_journal_next_block(j, j->write_pos);
+	j->write_count++;
+	if (j->write_pos == j->checkpoint_block) {
+		j->write_pos = briefs_journal_next_block(j, j->write_pos);
+		j->write_count++;
+	}
+}
+
+/*
+ * journal_begin_block_locked - reset the current block buffer for reuse.
+ *
+ * @bump_seq advances block_seq for a reused block.  Journal init passes false:
+ * its freshly kzalloc'd header starts at seq 0.
+ */
+static void journal_begin_block_locked(struct briefs_journal *j, bool bump_seq)
+{
+	memset(j->cur_block, 0, JOURNAL_BLOCK_SIZE);
+	j->cur_hdr->magic = cpu_to_le32(JOURNAL_MAGIC);
+	if (bump_seq)
+		j->cur_hdr->block_seq =
+			cpu_to_le32(le32_to_cpu(j->cur_hdr->block_seq) + 1);
+	j->write_offset = sizeof(struct journal_block_header);
+	j->dirty = false;
+}
+
+/*
  * Initialize journal from superblock
  */
 int briefs_journal_init(struct briefs_journal *j, struct briefs_superblock *sb) {
@@ -430,8 +464,7 @@ int briefs_journal_init(struct briefs_journal *j, struct briefs_superblock *sb) 
 	if (!j->cur_block) return -ENOMEM;
 
 	j->cur_hdr = (struct journal_block_header *)j->cur_block;
-	j->cur_hdr->magic = cpu_to_le32(JOURNAL_MAGIC);
-	j->write_offset = sizeof(struct journal_block_header); /* 16 bytes */
+	journal_begin_block_locked(j, false);
 
 	pr_debug("briefs: journal initialized (start=%llu, end=%llu, checkpoint=%llu)\n",
 		j->journal_start, j->journal_end, j->checkpoint_block);
@@ -598,18 +631,8 @@ static int briefs_journal_flush_cur_block_locked(struct briefs_journal *j)
 	if (ret)
 		return ret;
 
-	j->write_pos = briefs_journal_next_block(j, j->write_pos);
-	j->write_count++;
-	if (j->write_pos == j->checkpoint_block) {
-		j->write_pos = briefs_journal_next_block(j, j->write_pos);
-		j->write_count++;
-	}
-
-	memset(j->cur_block, 0, JOURNAL_BLOCK_SIZE);
-	j->cur_hdr->magic = cpu_to_le32(JOURNAL_MAGIC);
-	j->cur_hdr->block_seq = cpu_to_le32(le32_to_cpu(j->cur_hdr->block_seq) + 1);
-	j->write_offset = sizeof(struct journal_block_header);
-	j->dirty = false;
+	journal_advance_write_pos_locked(j);
+	journal_begin_block_locked(j, true);
 	return 0;
 }
 
@@ -3163,15 +3186,8 @@ static int __briefs_journal_sync_locked(struct briefs_journal *j, bool checkpoin
 		return ret;
 	}
 
-	/* Advance write position */
-	j->write_pos = briefs_journal_next_block(j, j->write_pos);
-	j->write_count++;
-
-	/* Don't clobber the checkpoint block */
-	if (j->write_pos == j->checkpoint_block) {
-		j->write_pos = briefs_journal_next_block(j, j->write_pos);
-		j->write_count++;
-	}
+	/* Advance write position, skipping the reserved checkpoint block. */
+	journal_advance_write_pos_locked(j);
 
 	/* The first journal block this sync has NOT taken responsibility for.
 	 * Everything below own_next is either inside the range we are about to
@@ -3187,13 +3203,8 @@ static int __briefs_journal_sync_locked(struct briefs_journal *j, bool checkpoin
 	own_next = j->write_pos;
 	own_count = j->write_count;
 
-	/* Reset for next block */
-	memset(j->cur_block, 0, JOURNAL_BLOCK_SIZE);
-	j->cur_hdr->magic = cpu_to_le32(JOURNAL_MAGIC);
-	j->cur_hdr->block_seq = cpu_to_le32(le32_to_cpu(j->cur_hdr->block_seq) + 1);
-	j->write_offset = sizeof(struct journal_block_header);
-
-	j->dirty = false;
+	/* Reset for next block. */
+	journal_begin_block_locked(j, true);
 
 	/*
 	 * Durable-write the journal blocks BEFORE the commit point.  The commit
