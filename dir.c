@@ -543,6 +543,29 @@ int briefs_tmpfile(struct mnt_idmap *idmap, struct inode *dir,
 }
 
 /*
+ * briefs_unwind_new_entry - undo a just-created directory entry.
+ *
+ * The entry was added to @dir and @inode's nlink was bumped.  Roll both back
+ * on disk: drop the link count, remove the entry, emit the compensating
+ * journal record, and persist the restored inode.  The VFS still owns the
+ * dentry, so only filesystem state is touched.
+ */
+static void briefs_unwind_new_entry(struct inode *dir, struct dentry *new_dentry,
+				    struct inode *inode,
+				    struct briefs_sb_info *bsi)
+{
+	struct briefs_inode_info *binfo = briefs_i(inode);
+
+	drop_nlink(inode);
+	binfo->disk_inode.nlinks = inode->i_nlink;
+	briefs_remove_dir_entry(dir, new_dentry->d_name.name,
+				new_dentry->d_name.len);
+	briefs_journal_dir_del(bsi->journal, dir->i_ino, new_dentry);
+	briefs_persist_disk_inode(dir->i_sb, inode->i_ino,
+				  &binfo->disk_inode, false);
+}
+
+/*
  * briefs_link - create a hard link.
  *
  * Creates a new directory entry pointing at the same inode as old_dentry.
@@ -611,13 +634,7 @@ int briefs_link(struct dentry *old_dentry, struct inode *dir,
 								&binfo->disk_inode, false);
 		if (ret) {
 			pr_err("briefs: link failed to persist target inode: %d\n", ret);
-			drop_nlink(inode);
-			binfo->disk_inode.nlinks = inode->i_nlink;
-			briefs_remove_dir_entry(dir, new_dentry->d_name.name,
-							new_dentry->d_name.len);
-			briefs_journal_dir_del(bsi->journal, dir->i_ino, new_dentry);
-			briefs_persist_disk_inode(dir->i_sb, inode->i_ino,
-								  &binfo->disk_inode, false);
+			briefs_unwind_new_entry(dir, new_dentry, inode, bsi);
 			return ret;
 		}
 	}
@@ -627,15 +644,8 @@ int briefs_link(struct dentry *old_dentry, struct inode *dir,
 						BRIEFS_DIR_ENTRY_PREFIX_LEN + new_dentry->d_name.len,
 						0);
 	if (ret) {
-		struct briefs_inode_info *binfo = briefs_i(inode);
 		pr_err("briefs: link failed to update parent dir: %d\n", ret);
-		drop_nlink(inode);
-		binfo->disk_inode.nlinks = inode->i_nlink;
-		briefs_remove_dir_entry(dir, new_dentry->d_name.name,
-						new_dentry->d_name.len);
-		briefs_journal_dir_del(bsi->journal, dir->i_ino, new_dentry);
-		briefs_persist_disk_inode(dir->i_sb, inode->i_ino,
-							  &binfo->disk_inode, false);
+		briefs_unwind_new_entry(dir, new_dentry, inode, bsi);
 		return ret;
 	}
 
