@@ -1020,6 +1020,88 @@ static int briefs_repoint_dir_entry(struct inode *dir, const char *name,
 }
 
 /*
+ * briefs_rename_replace_target - remove an existing destination entry.
+ *
+ * Shared by plain rename and RENAME_WHITEOUT.  Returns 0 when there was no
+ * target or it was removed and accounted for.  On error, *target_removed says
+ * whether the entry was already removed: if true the caller must run its
+ * fail_target restore path; if false nothing was mutated and the caller can
+ * return the error directly.  *old_target_ftype is set for the restore.
+ */
+static int briefs_rename_replace_target(struct inode *new_dir,
+					struct dentry *new_dentry,
+					struct briefs_sb_info *bsi,
+					bool *target_removed,
+					u8 *old_target_ftype)
+{
+	struct inode *old_target;
+	struct briefs_inode_info *old_target_binfo = NULL;
+	int ret;
+
+	if (!d_really_is_positive(new_dentry))
+		return 0;
+
+	old_target = d_inode(new_dentry);
+	if (old_target) {
+		old_target_binfo = briefs_i(old_target);
+		*old_target_ftype = (old_target->i_mode & S_IFMT) >> 12;
+	}
+
+	/*
+	 * Renaming over an existing directory requires the target to be
+	 * empty.  The VFS does NOT check this for ->rename (unlike rmdir),
+	 * so the filesystem must; otherwise a non-empty target would be
+	 * silently replaced and its children orphaned (generic/023:
+	 * dire/tree and tree/tree must return -ENOTEMPTY).  Non-dir targets
+	 * are always replaceable; dir-over-non-dir / non-dir-over-dir are
+	 * already rejected as -ENOTDIR/-EISDIR by the VFS via may_delete.
+	 */
+	if (old_target && S_ISDIR(old_target->i_mode)) {
+		int eret = 0;
+
+		if (!briefs_empty_dir(old_target, &eret))
+			return eret;	/* -ENOTEMPTY (or -ENOMEM) */
+	}
+
+	ret = briefs_remove_dir_entry(new_dir, new_dentry->d_name.name,
+				      new_dentry->d_name.len);
+	if (ret)
+		return ret;
+	*target_removed = true;
+
+	ret = briefs_journal_dir_del(bsi->journal, new_dir->i_ino, new_dentry);
+	if (ret)
+		return ret;
+
+	/*
+	 * Drop the target's link count.  For non-directories this may bring
+	 * nlink to 0, in which case the VFS will evict the inode and free its
+	 * data.  For directories we also need to clear the parent's extra link.
+	 * Note: the VFS has already checked that the target is empty for
+	 * directory renames.
+	 */
+	if (old_target) {
+		if (S_ISDIR(old_target->i_mode)) {
+			drop_nlink(new_dir);
+			clear_nlink(old_target);
+		} else {
+			drop_nlink(old_target);
+			mark_inode_dirty(old_target);
+		}
+		old_target_binfo->disk_inode.nlinks = old_target->i_nlink;
+		briefs_journal_inode_update(bsi->journal, old_target);
+		ret = briefs_persist_disk_inode(old_target->i_sb,
+						old_target->i_ino,
+						&old_target_binfo->disk_inode,
+						false);
+		if (ret)
+			return ret;
+	}
+
+	return briefs_update_parent_dir(new_dir, bsi, 0, 0);
+}
+
+/*
  * briefs_rename_whiteout - RENAME_WHITEOUT with the in-place repoint ordering
  * from ext4 commit 6b4b8e6b4ad8 ("ext4: fix bug for rename with RENAME_WHITEOUT")
  * so the source cannot be lost under ENOSPC.
@@ -1061,9 +1143,7 @@ static int briefs_rename_whiteout(struct mnt_idmap *idmap,
 {
 	struct briefs_sb_info *bsi = old_dir->i_sb->s_fs_info;
 	struct inode *whiteout_inode = NULL;
-	struct inode *old_target = NULL;
 	struct briefs_inode_info *moved_binfo = NULL;
-	struct briefs_inode_info *old_target_binfo = NULL;
 	unsigned int old_olddir_nlink = old_dir->i_nlink;
 	unsigned int old_newdir_nlink = new_dir->i_nlink;
 	u64 old_parent_ino = 0;
@@ -1077,45 +1157,13 @@ static int briefs_rename_whiteout(struct mnt_idmap *idmap,
 
 	/* 1. Replace an existing target.  Failure here is before any source
 	 *    mutation, so the source is untouched. */
-	if (d_really_is_positive(new_dentry)) {
-		old_target = d_inode(new_dentry);
-		if (old_target) {
-			old_target_binfo = briefs_i(old_target);
-			old_target_ftype = (old_target->i_mode & S_IFMT) >> 12;
-		}
-		if (old_target && S_ISDIR(old_target->i_mode)) {
-			int eret = 0;
-			if (!briefs_empty_dir(old_target, &eret))
-				return eret;
-		}
-		ret = briefs_remove_dir_entry(new_dir, new_dentry->d_name.name,
-					      new_dentry->d_name.len);
-		if (ret)
-			return ret;
-		target_removed = true;
-		ret = briefs_journal_dir_del(bsi->journal, new_dir->i_ino, new_dentry);
-		if (ret)
+	ret = briefs_rename_replace_target(new_dir, new_dentry, bsi,
+					   &target_removed,
+					   &old_target_ftype);
+	if (ret) {
+		if (target_removed)
 			goto fail_target;
-		if (old_target) {
-			if (S_ISDIR(old_target->i_mode)) {
-				drop_nlink(new_dir);
-				clear_nlink(old_target);
-			} else {
-				drop_nlink(old_target);
-				mark_inode_dirty(old_target);
-			}
-			old_target_binfo->disk_inode.nlinks = old_target->i_nlink;
-			briefs_journal_inode_update(bsi->journal, old_target);
-			ret = briefs_persist_disk_inode(old_target->i_sb,
-							old_target->i_ino,
-							&old_target_binfo->disk_inode,
-							false);
-			if (ret)
-				goto fail_target;
-		}
-		ret = briefs_update_parent_dir(new_dir, bsi, 0, 0);
-		if (ret)
-			goto fail_target;
+		return ret;
 	}
 
 	/* 2. Allocate the whiteout inode before mutating the source entry. */
@@ -1335,68 +1383,13 @@ int briefs_rename(struct mnt_idmap *idmap, struct inode *old_dir, struct dentry 
 	 * The caller has already validated that the operation is permitted
 	 * (directory targets are rejected by the VFS, etc.).
 	 */
-	if (d_really_is_positive(new_dentry)) {
-		struct inode *old_target = d_inode(new_dentry);
-		struct briefs_inode_info *old_target_binfo = NULL;
-
-		if (old_target) {
-			old_target_binfo = briefs_i(old_target);
-			old_target_ftype = (old_target->i_mode & S_IFMT) >> 12;
-		}
-
-		/* Renaming over an existing directory requires the target to be
-		 * empty.  The VFS does NOT check this for ->rename (unlike rmdir),
-		 * so the filesystem must; otherwise a non-empty target would be
-		 * silently replaced and its children orphaned (generic/023:
-		 * dire/tree and tree/tree must return -ENOTEMPTY).  Non-dir targets
-		 * are always replaceable; dir-over-non-dir / non-dir-over-dir are
-		 * already rejected as -ENOTDIR/-EISDIR by the VFS via may_delete. */
-		if (old_target && S_ISDIR(old_target->i_mode)) {
-			int eret = 0;
-
-			if (!briefs_empty_dir(old_target, &eret))
-				return eret;	/* -ENOTEMPTY (or -ENOMEM) */
-		}
-
-		ret = briefs_remove_dir_entry(new_dir, new_dentry->d_name.name,
-					      new_dentry->d_name.len);
-		if (ret)
-			return ret;
-		target_removed = true;
-
-		ret = briefs_journal_dir_del(bsi->journal, new_dir->i_ino, new_dentry);
-		if (ret)
+	ret = briefs_rename_replace_target(new_dir, new_dentry, bsi,
+					   &target_removed,
+					   &old_target_ftype);
+	if (ret) {
+		if (target_removed)
 			goto fail_target;
-
-		/*
-		 * Drop the target's link count. For non-directories this may bring
-		 * nlink to 0, in which case the VFS will evict the inode and free its
-		 * data. For directories we also need to clear the parent's extra
-		 * link. Note: the VFS has already checked that the target is empty
-		 * for directory renames.
-		 */
-		if (old_target) {
-			if (S_ISDIR(old_target->i_mode)) {
-				drop_nlink(new_dir);
-				clear_nlink(old_target);
-			} else {
-				drop_nlink(old_target);
-				mark_inode_dirty(old_target);
-			}
-			old_target_binfo->disk_inode.nlinks = old_target->i_nlink;
-			briefs_journal_inode_update(bsi->journal, old_target);
-			ret = briefs_persist_disk_inode(old_target->i_sb,
-							old_target->i_ino,
-							&old_target_binfo->disk_inode,
-							false);
-			if (ret)
-				goto fail_target;
-		}
-
-		ret = briefs_update_parent_dir(new_dir, bsi, 0, 0);
-		if (ret)
-			goto fail_target;
-
+		return ret;
 	}
 
 	/*
