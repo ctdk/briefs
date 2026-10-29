@@ -367,6 +367,29 @@ void briefs_handle_meta_write_error(struct super_block *sb, const char *ctx)
 }
 
 /*
+ * briefs_inode_rmw_begin - begin an inode-block read-modify-write.
+ *
+ * Waits for any in-flight writeback and rejects a buffer whose writeback
+ * failed (BH_Uptodate cleared).  Returns 0 with the buffer still locked on
+ * success, so the caller can apply its update under the lock; unlocks and
+ * reports -EIO on failure.  @inode is optional: the persist path has no inode
+ * to mark AS_EIO, while write_inode does.
+ */
+static int briefs_inode_rmw_begin(struct super_block *sb, struct inode *inode,
+				  struct buffer_head *bh, const char *ctx)
+{
+	lock_buffer(bh);
+	if (buffer_uptodate(bh))
+		return 0;
+	unlock_buffer(bh);
+	briefs_check_meta_write_error(bh);
+	briefs_handle_meta_write_error(sb, ctx);
+	if (inode)
+		mapping_set_error(inode->i_mapping, -EIO);
+	return -EIO;
+}
+
+/*
  * Persist a complete struct briefs_inode to disk for the given inode number.
  * If sync is true, also sync the buffer to ensure durability (used during
  * journal replay).  Returns 0 on success, negative errno on error.
@@ -399,19 +422,9 @@ int briefs_persist_disk_inode(struct super_block *sb, u64 ino,
 	 * (BH_Uptodate cleared, e.g. generic/753) and propagates -EIO instead of
 	 * re-dirtying a broken buffer.
 	 */
-	lock_buffer(bh);
-	if (!buffer_uptodate(bh)) {
-		unlock_buffer(bh);
-		briefs_check_meta_write_error(bh);
-		/*
-		 * Feed the write error to the errors= policy, as
-		 * briefs_write_inode() does.  This function has no inode to
-		 * mark AS_EIO; the -EIO return already tells callers that care.
-		 */
-		briefs_handle_meta_write_error(sb, "persist disk inode");
-		ret = -EIO;
+	ret = briefs_inode_rmw_begin(sb, NULL, bh, "persist disk inode");
+	if (ret)
 		goto out_release;
-	}
 	briefs_cpu_inode_to_disk(src, di);
 	if (sync) {
 		/* synchronous write-through: mark + sync after unlocking the buffer
@@ -872,15 +885,9 @@ int briefs_write_inode(struct inode *inode, struct writeback_control *wbc) {
 	 * working on a private copy prevents a concurrent writeback from capturing
 	 * a partially-modified buffer.
 	 */
-	lock_buffer(bh);
-	if (!buffer_uptodate(bh)) {
-		unlock_buffer(bh);
-		briefs_check_meta_write_error(bh);
-		briefs_handle_meta_write_error(inode->i_sb, "write inode");
-		mapping_set_error(inode->i_mapping, -EIO);
-		ret = -EIO;
+	ret = briefs_inode_rmw_begin(inode->i_sb, inode, bh, "write inode");
+	if (ret)
 		goto out_release;
-	}
 	memcpy(&local_di, disk_inode, sizeof(local_di));
 	unlock_buffer(bh);
 
@@ -933,15 +940,9 @@ int briefs_write_inode(struct inode *inode, struct writeback_control *wbc) {
 	 * journal record above preserves the change for replay, and writeback
 	 * retries once the device recovers.
 	 */
-	lock_buffer(bh);
-	if (!buffer_uptodate(bh)) {
-		unlock_buffer(bh);
-		briefs_check_meta_write_error(bh);
-		briefs_handle_meta_write_error(inode->i_sb, "write inode");
-		mapping_set_error(inode->i_mapping, -EIO);
-		ret = -EIO;
+	ret = briefs_inode_rmw_begin(inode->i_sb, inode, bh, "write inode");
+	if (ret)
 		goto out_release;
-	}
 	memcpy(disk_inode, &local_di, sizeof(local_di));
 	briefs_mark_buffer_dirty(bh, inode->i_sb);
 	unlock_buffer(bh);
