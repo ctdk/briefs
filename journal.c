@@ -1327,6 +1327,58 @@ static int replay_dir_update(struct super_block *sb, struct jrn_dir_update *rec)
 }
 
 /*
+ * replay_read_inode - read an inode slot for a replay record.
+ *
+ * Returns 0 with *bh pinned and *di pointing at the slot, 1 when the slot is
+ * free (magic 0, zeroed by briefs_free_inode_num) and the record must be
+ * skipped, or a negative errno on I/O failure or corruption.
+ *
+ * briefs_read_inode_block() validates the inode number's range but not the
+ * slot's magic; that check lives in briefs_read_and_fill_inode() on the iget
+ * path.  Replay reads the slot directly, so it must check here: applying a
+ * record to a released slot resurrects a freed inode.  A non-zero magic other
+ * than INOD is on-disk corruption and aborts the mount like an I/O error.
+ */
+static int replay_read_inode(struct super_block *sb, u64 ino,
+			     struct buffer_head **bh,
+			     struct briefs_disk_inode **di)
+{
+	u64 magic;
+	int err;
+
+	*bh = briefs_read_inode_block(sb, ino, di);
+	if (IS_ERR(*bh)) {
+		err = PTR_ERR(*bh);
+		*bh = NULL;
+		if (err == -EINVAL) {
+			/* ino == 0: no inode slot can exist for this record. */
+			pr_err("briefs: replay record for invalid inode 0\n");
+			return -EIO;
+		}
+		pr_err("briefs: replay failed to read inode block for %llu (err=%d)\n",
+		       ino, err);
+		return err;
+	}
+
+	magic = le64_to_cpu((*di)->magic);
+	if (magic == 0) {
+		pr_debug("briefs: replay skipping freed inode %llu\n", ino);
+		brelse(*bh);
+		*bh = NULL;
+		return 1;
+	}
+	if (magic != _BRIEFS_INODE_MAGIC) {
+		pr_err("briefs: replay invalid inode magic for %llu: 0x%llx\n",
+		       ino, (unsigned long long)magic);
+		brelse(*bh);
+		*bh = NULL;
+		return -EIO;
+	}
+
+	return 0;
+}
+
+/*
  * Replay a JRN_INODE_UPDATE record.
  * Writes the recorded inode state back to the on-disk inode block.
  * Returns 0 on success, -EIO on I/O error.
@@ -1351,19 +1403,11 @@ static int replay_inode_update(struct super_block *sb, struct jrn_inode_update *
 	u64 ctime_nsec = le64_to_cpu(rec->ctime_nsec);
 	u32 flags = le32_to_cpu(rec->flags);
 
-	bh = briefs_read_inode_block(sb, ino, &di);
-	if (IS_ERR(bh)) {
-		int err = PTR_ERR(bh);
-		/* -EINVAL means inode magic was 0 (freed inode) - skippable.
-		 * -EIO means real I/O failure - should fail mount. */
-		if (err == -EINVAL) {
-			pr_debug("briefs: replay skipping freed inode %llu\n", ino);
-			return 0;
-		}
-		pr_err("briefs: replay failed to read inode block for %llu (err=%d)\n",
-			ino, err);
+	err = replay_read_inode(sb, ino, &bh, &di);
+	if (err > 0)	/* freed slot: the record is stale */
+		return 0;
+	if (err)
 		return err;
-	}
 
 	/* The on-disk slot is in use (magic INOD).  If this record carries a
 	 * generation (newer journals) and it does not match the slot's, the slot
@@ -1552,19 +1596,11 @@ static int replay_inode_full(struct super_block *sb, struct jrn_inode_full *rec)
 	int err;
 	u64 ino = le64_to_cpu(rec->ino);
 
-	bh = briefs_read_inode_block(sb, ino, &di);
-	if (IS_ERR(bh)) {
-		int err = PTR_ERR(bh);
-		/* -EINVAL means inode magic was 0 (freed inode) - skippable.
-		 * -EIO means real I/O failure - should fail mount. */
-		if (err == -EINVAL) {
-			pr_debug("briefs: replay skipping freed inode %llu\n", ino);
-			return 0;
-		}
-		pr_err("briefs: replay failed to read inode block for %llu (err=%d)\n",
-			ino, err);
+	err = replay_read_inode(sb, ino, &bh, &di);
+	if (err > 0)	/* freed slot: the record is stale */
+		return 0;
+	if (err)
 		return err;
-	}
 
 	/* The on-disk slot is in use (magic INOD).  If the snapshot's inode
 	 * generation does not match the slot's, the slot has been freed and
