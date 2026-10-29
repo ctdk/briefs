@@ -586,6 +586,23 @@ static u32 compute_record_checksum(enum journal_record_type type, u32 flags,
 }
 
 /*
+ * journal_record_hdr_init - fill a record header and its checksum.
+ *
+ * Kept next to compute_record_checksum() so the fields stored in the header
+ * and the values covered by the CRC cannot drift apart.
+ */
+static void journal_record_hdr_init(struct journal_record_hdr *hdr,
+				    enum journal_record_type type,
+				    u32 data_len, const void *data)
+{
+	hdr->type = cpu_to_le32((u32)type);
+	hdr->flags = cpu_to_le32(0);
+	hdr->data_len = cpu_to_le32(data_len);
+	hdr->checksum = cpu_to_le32(compute_record_checksum(type, 0, data_len,
+							    data));
+}
+
+/*
  * Verify a journal record checksum.
  * Returns 0 if the checksum is valid (or zero, meaning legacy/no checksum),
  * -EIO if it does not match.
@@ -876,10 +893,8 @@ static int __briefs_journal_write_record_locked(struct briefs_journal *j,
 
 	/* Write record header */
 	struct journal_record_hdr *hdr = (struct journal_record_hdr *)(j->cur_block + j->write_offset);
-	hdr->type = cpu_to_le32((u32)type);
-	hdr->flags = cpu_to_le32(0);
-	hdr->data_len = cpu_to_le32(data_len);
-	hdr->checksum = cpu_to_le32(compute_record_checksum(type, 0, data_len, data));
+
+	journal_record_hdr_init(hdr, type, data_len, data);
 
 	/* Copy record data after header */
 	memcpy(j->cur_block + j->write_offset + hdr_size, data, data_len);
@@ -982,10 +997,7 @@ static int briefs_journal_retire_locked(struct briefs_journal *j,
 	cp_hdr->record_count = cpu_to_le32(1);
 
 	rec_hdr = (struct journal_record_hdr *)(cp_buf + sizeof(struct journal_block_header));
-	rec_hdr->type = cpu_to_le32(JRN_CHECKPOINT);
-	rec_hdr->flags = cpu_to_le32(0);
-	rec_hdr->data_len = cpu_to_le32(sizeof(cp));
-	rec_hdr->checksum = cpu_to_le32(compute_record_checksum(JRN_CHECKPOINT, 0, sizeof(cp), &cp));
+	journal_record_hdr_init(rec_hdr, JRN_CHECKPOINT, sizeof(cp), &cp);
 
 	memcpy(cp_buf + sizeof(struct journal_block_header) + sizeof(*rec_hdr), &cp, sizeof(cp));
 
