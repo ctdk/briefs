@@ -1102,6 +1102,72 @@ static int briefs_rename_replace_target(struct inode *new_dir,
 }
 
 /*
+ * briefs_rename_move_parent - update cross-directory nlink/parent state.
+ *
+ * A directory moved to a different parent drops a link from the old parent,
+ * gains one on the new, and records the new parent inode.  Returns 0 when the
+ * rename is not cross-directory (with *changed left false).  On a persist
+ * error *changed is already true, so the caller's fail path restores the
+ * saved nlink/parent state.
+ */
+static int briefs_rename_move_parent(struct inode *old_dir,
+				     struct inode *new_dir,
+				     struct inode *inode,
+				     struct briefs_sb_info *bsi,
+				     struct briefs_inode_info **moved_binfo,
+				     u64 *old_parent_ino, bool *changed)
+{
+	struct briefs_inode_info *binfo;
+	int ret;
+
+	if (old_dir == new_dir || !S_ISDIR(inode->i_mode))
+		return 0;
+
+	binfo = briefs_i(inode);
+	*old_parent_ino = binfo->disk_inode.parent_inode;
+	drop_nlink(old_dir);
+	inc_nlink(new_dir);
+	binfo->disk_inode.parent_inode = new_dir->i_ino;
+
+	*moved_binfo = binfo;
+	*changed = true;
+
+	briefs_journal_inode_update(bsi->journal, old_dir);
+	briefs_journal_inode_update(bsi->journal, new_dir);
+	briefs_journal_inode_update(bsi->journal, inode);
+
+	ret = briefs_persist_disk_inode(inode->i_sb, inode->i_ino,
+					&binfo->disk_inode, false);
+	return ret;
+}
+
+/*
+ * briefs_rename_restore_parent - undo briefs_rename_move_parent().
+ *
+ * Restore the saved nlink counts and the moved inode's parent_inode, then
+ * persist and journal the three inodes.  Called only when the move was
+ * applied and a later step failed.
+ */
+static void briefs_rename_restore_parent(struct inode *old_dir,
+					 struct inode *new_dir,
+					 struct inode *inode,
+					 struct briefs_sb_info *bsi,
+					 struct briefs_inode_info *moved_binfo,
+					 u64 old_parent_ino,
+					 unsigned int old_olddir_nlink,
+					 unsigned int old_newdir_nlink)
+{
+	set_nlink(old_dir, old_olddir_nlink);
+	set_nlink(new_dir, old_newdir_nlink);
+	moved_binfo->disk_inode.parent_inode = old_parent_ino;
+	briefs_persist_disk_inode(inode->i_sb, inode->i_ino,
+				  &moved_binfo->disk_inode, false);
+	briefs_journal_inode_update(bsi->journal, old_dir);
+	briefs_journal_inode_update(bsi->journal, new_dir);
+	briefs_journal_inode_update(bsi->journal, inode);
+}
+
+/*
  * briefs_rename_whiteout - RENAME_WHITEOUT with the in-place repoint ordering
  * from ext4 commit 6b4b8e6b4ad8 ("ext4: fix bug for rename with RENAME_WHITEOUT")
  * so the source cannot be lost under ENOSPC.
@@ -1222,21 +1288,11 @@ static int briefs_rename_whiteout(struct mnt_idmap *idmap,
 		goto fail;
 
 	/* 5. Cross-directory rename nlink/parent_inode. */
-	if (old_dir != new_dir && S_ISDIR(inode->i_mode)) {
-		moved_binfo = briefs_i(inode);
-		old_parent_ino = moved_binfo->disk_inode.parent_inode;
-		drop_nlink(old_dir);
-		inc_nlink(new_dir);
-		moved_binfo->disk_inode.parent_inode = new_dir->i_ino;
-		crossdir_changed = true;
-		briefs_journal_inode_update(bsi->journal, old_dir);
-		briefs_journal_inode_update(bsi->journal, new_dir);
-		briefs_journal_inode_update(bsi->journal, inode);
-		ret = briefs_persist_disk_inode(inode->i_sb, inode->i_ino,
-						&moved_binfo->disk_inode, false);
-		if (ret)
-			goto fail;
-	}
+	ret = briefs_rename_move_parent(old_dir, new_dir, inode, bsi,
+					&moved_binfo, &old_parent_ino,
+					&crossdir_changed);
+	if (ret)
+		goto fail;
 
 	ret = briefs_update_parent_dir(old_dir, bsi, 0, 0);
 	if (ret)
@@ -1285,16 +1341,11 @@ fail:
 	 * first (overwriting the whiteout link) so aborting the whiteout inode
 	 * leaves no dangling dir entry.  None of this allocates, so it cannot
 	 * fail ENOSPC. */
-	if (crossdir_changed) {
-		set_nlink(old_dir, old_olddir_nlink);
-		set_nlink(new_dir, old_newdir_nlink);
-		moved_binfo->disk_inode.parent_inode = old_parent_ino;
-		briefs_persist_disk_inode(inode->i_sb, inode->i_ino,
-					  &moved_binfo->disk_inode, false);
-		briefs_journal_inode_update(bsi->journal, old_dir);
-		briefs_journal_inode_update(bsi->journal, new_dir);
-		briefs_journal_inode_update(bsi->journal, inode);
-	}
+	if (crossdir_changed)
+		briefs_rename_restore_parent(old_dir, new_dir, inode, bsi,
+					     moved_binfo, old_parent_ino,
+					     old_olddir_nlink,
+					     old_newdir_nlink);
 	if (new_added) {
 		briefs_remove_dir_entry(new_dir, new_dentry->d_name.name,
 					new_dentry->d_name.len);
@@ -1424,24 +1475,11 @@ int briefs_rename(struct mnt_idmap *idmap, struct inode *old_dir, struct dentry 
 		goto fail;
 
 	/* Handle cross-directory rename: update nlink and parent_inode */
-	if (old_dir != new_dir && S_ISDIR(inode->i_mode)) {
-		moved_binfo = briefs_i(inode);
-		old_parent_ino = moved_binfo->disk_inode.parent_inode;
-
-		drop_nlink(old_dir);
-		inc_nlink(new_dir);
-		moved_binfo->disk_inode.parent_inode = new_dir->i_ino;
-		crossdir_changed = true;
-
-		briefs_journal_inode_update(bsi->journal, old_dir);
-		briefs_journal_inode_update(bsi->journal, new_dir);
-		briefs_journal_inode_update(bsi->journal, inode);
-
-		ret = briefs_persist_disk_inode(inode->i_sb, inode->i_ino,
-					  &moved_binfo->disk_inode, false);
-		if (ret)
-			goto fail;
-	}
+	ret = briefs_rename_move_parent(old_dir, new_dir, inode, bsi,
+					&moved_binfo, &old_parent_ino,
+					&crossdir_changed);
+	if (ret)
+		goto fail;
 
 	/* Persist parent directory nlink changes */
 	ret = briefs_update_parent_dir(old_dir, bsi, 0, 0);
@@ -1482,16 +1520,11 @@ int briefs_rename(struct mnt_idmap *idmap, struct inode *old_dir, struct dentry 
 
 fail:
 	/* Restore cross-directory nlink and parent_inode state. */
-	if (crossdir_changed) {
-		set_nlink(old_dir, old_olddir_nlink);
-		set_nlink(new_dir, old_newdir_nlink);
-		moved_binfo->disk_inode.parent_inode = old_parent_ino;
-		briefs_persist_disk_inode(inode->i_sb, inode->i_ino,
-					  &moved_binfo->disk_inode, false);
-		briefs_journal_inode_update(bsi->journal, old_dir);
-		briefs_journal_inode_update(bsi->journal, new_dir);
-		briefs_journal_inode_update(bsi->journal, inode);
-	}
+	if (crossdir_changed)
+		briefs_rename_restore_parent(old_dir, new_dir, inode, bsi,
+					     moved_binfo, old_parent_ino,
+					     old_olddir_nlink,
+					     old_newdir_nlink);
 
 	/* Undo the new entry and its journal record. */
 	if (new_added) {
