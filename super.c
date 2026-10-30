@@ -40,7 +40,15 @@ int briefs_sync_fs(struct super_block *sb, int wait)
 	struct briefs_sb_info *bsi = sb->s_fs_info;
 	int ret = 0;
 
-	if (bsi->journal && bsi->journal->dirty)
+	/*
+	 * Always enter the journal sync.  Its pending-snapshot drain runs
+	 * before the ring-dirty check by design, and briefs_write_inode()
+	 * queues a snapshot without dirtying the ring.  Gating on j->dirty let
+	 * a syncfs with a clean ring skip the drain, losing the tail inode
+	 * snapshots queued by the just-completed inode writeback
+	 * (generic/048/049).
+	 */
+	if (bsi->journal)
 		ret = briefs_journal_sync(bsi->journal);
 	if (bsi->journal) {
 		int r2 = briefs_journal_flush_owned(bsi->journal);
