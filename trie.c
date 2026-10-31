@@ -1110,6 +1110,52 @@ static void trie_unlink_child(struct super_block *sb, u64 parent_ref,
 }
 
 /*
+ * trie_relink_child - point the parent's link to @old_child at @new_ref.
+ *
+ * @pnode is the parent, already read writable by the caller.  If its
+ * first_child is @old_child the link is updated in place; otherwise walk the
+ * sibling chain to the node whose next_sibling is @old_child.  The changed
+ * node's buffer is marked dirty here; the caller still owns @pnode's buffer
+ * and marks it dirty as before.  A corrupt/cyclic chain (or an unreadable
+ * sibling) is warned and left unchanged, matching the old open-coded loops.
+ */
+static void trie_relink_child(struct super_block *sb,
+			      struct briefs_trie_node *pnode,
+			      u64 old_child, u64 new_ref, const char *what)
+{
+	u64 prev = trie_node_first_child(pnode);
+	u64 cap = BRIEFS_TRIE_SIBLING_MAX;
+	u64 visited = 0;
+
+	if (prev == old_child) {
+		trie_node_set_first_child(pnode, new_ref);
+		return;
+	}
+
+	while (!TRIE_REF_IS_NULL(prev)) {
+		struct buffer_head *tbh;
+		struct briefs_trie_page *tpage;
+		struct briefs_trie_node *tmp;
+
+		if (++visited > cap) {
+			pr_warn("briefs: trie %s relink exceeded %llu nodes (corrupt/cyclic trie), aborting\n",
+				what, cap);
+			return;
+		}
+		if (trie_get_node(sb, prev, &tbh, &tpage, &tmp) != 0)
+			return;
+		if (trie_node_next_sibling(tmp) == old_child) {
+			trie_node_set_next_sibling(tmp, new_ref);
+			briefs_mark_buffer_dirty(tbh, sb);
+			brelse(tbh);
+			return;
+		}
+		prev = trie_node_next_sibling(tmp);
+		brelse(tbh);
+	}
+}
+
+/*
  * Split a pure leaf at the given position.  The leaf currently hangs off
  * parent `cur` at byte value `bval` (the new name's byte at `pos`).  On
  * return, *cur_out holds the node reference to continue descending from.
@@ -1150,33 +1196,7 @@ static int trie_split_leaf(struct super_block *sb, u64 cur, u64 child,
 	/* Reparent: find link from cur to child, redirect to internal. */
 	if (trie_get_node(sb, cur, &gbh, &gpage, &gnode) != 0)
 		return -EIO;
-	if (trie_node_first_child(gnode) == child) {
-		trie_node_set_first_child(gnode, internal);
-	} else {
-		u64 prev = trie_node_first_child(gnode);
-		u64 cap = BRIEFS_TRIE_SIBLING_MAX;
-		u64 visited = 0;
-		while (!TRIE_REF_IS_NULL(prev)) {
-			struct buffer_head *tbh;
-			struct briefs_trie_page *tpage;
-			struct briefs_trie_node *tmp;
-			if (++visited > cap) {
-				pr_warn("briefs: trie split relink exceeded %llu nodes (corrupt/cyclic trie), aborting\n",
-					cap);
-				break;
-			}
-			if (trie_get_node(sb, prev, &tbh, &tpage, &tmp) != 0)
-				break;
-			if (trie_node_next_sibling(tmp) == child) {
-				trie_node_set_next_sibling(tmp, internal);
-				briefs_mark_buffer_dirty(tbh, sb);
-				brelse(tbh);
-				break;
-			}
-			prev = trie_node_next_sibling(tmp);
-			brelse(tbh);
-		}
-	}
+	trie_relink_child(sb, gnode, child, internal, "split");
 	briefs_mark_buffer_dirty(gbh, sb);
 	brelse(gbh);
 
@@ -1590,33 +1610,8 @@ collapse:
 				break;
 			}
 
-			if (trie_node_first_child(pn2) == check) {
-				trie_node_set_first_child(pn2, trie_node_next_sibling(cn2));
-			} else {
-				u64 w = trie_node_first_child(pn2);
-				u64 cap = BRIEFS_TRIE_SIBLING_MAX;
-				u64 visited = 0;
-				while (!TRIE_REF_IS_NULL(w)) {
-					struct buffer_head *wbh;
-					struct briefs_trie_page *wpage;
-					struct briefs_trie_node *wn;
-					if (++visited > cap) {
-						pr_warn("briefs: trie remove relink exceeded %llu nodes (corrupt/cyclic trie), aborting\n",
-							cap);
-						break;
-					}
-					if (trie_get_node(sb, w, &wbh, &wpage, &wn) != 0)
-						break;
-					if (trie_node_next_sibling(wn) == check) {
-						trie_node_set_next_sibling(wn, trie_node_next_sibling(cn2));
-						briefs_mark_buffer_dirty(wbh, sb);
-						brelse(wbh);
-						break;
-					}
-					w = trie_node_next_sibling(wn);
-					brelse(wbh);
-				}
-			}
+			trie_relink_child(sb, pn2, check,
+					  trie_node_next_sibling(cn2), "remove");
 			trie_node_set_child_count(pn2, trie_node_child_count(pn2) - 1);
 			briefs_mark_buffer_dirty(pbh2, sb);
 			brelse(pbh2);
