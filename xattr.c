@@ -234,6 +234,43 @@ briefs_xattr_find(struct inode *inode, const char *name, size_t name_len,
 	return NULL;
 }
 
+/*
+ * xattr_span_copy - copy the next span of an entry's value from @bh.
+ *
+ * @is_entry says @bh holds the xattr entry (so the value starts at
+ * @frag_off); otherwise @bh must be a continuation block.  Copies at most the
+ * rest of the value into @value + @copied and returns the byte count in
+ * @take.  Handles the value_offset == 0 sentinel (the caller skips the entry
+ * block) and the version-dependent header size.  Returns 0 or -EIO.
+ */
+static int xattr_span_copy(struct buffer_head *bh, bool is_entry, u32 frag_off,
+			   void *value, u32 copied, u32 value_len, u32 *take)
+{
+	u32 version, used, hdr_size, flags;
+	u32 payload_start, avail;
+
+	xattr_header_load(bh->b_data, &version, &used, NULL, NULL, &flags);
+	hdr_size = briefs_xattr_hdr_size(version);
+
+	if (is_entry) {
+		payload_start = frag_off;
+	} else if (flags & BRIEFS_XATTR_FLAG_CONT) {
+		payload_start = hdr_size;
+	} else {
+		/* A non-continuation block in the middle of a value is corrupt. */
+		return -EIO;
+	}
+
+	if (payload_start > used)
+		return -EIO;
+	avail = used - payload_start;
+	*take = min(avail, value_len - copied);
+	if (*take == 0)
+		return -EIO;
+	memcpy(value + copied, bh->b_data + payload_start, *take);
+	return 0;
+}
+
 /* Copy a value that may span continuation blocks.  @first_bh is the entry
  * block containing @e.  Releases every block it reads.  Returns 0 or -EIO.
  */
@@ -247,8 +284,7 @@ static int xattr_copy_value(struct super_block *sb, struct buffer_head *first_bh
 	int ret = 0;
 
 	while (copied < value_len) {
-		u32 version, used, hdr_size, flags;
-		u32 payload_start, avail, take;
+		u32 take;
 		struct buffer_head *next;
 
 		/* value_offset == 0 with a non-empty value means the whole value is
@@ -270,36 +306,13 @@ static int xattr_copy_value(struct super_block *sb, struct buffer_head *first_bh
 			continue;
 		}
 
-		xattr_header_load(bh->b_data, &version, &used, NULL, NULL, &flags);
-		hdr_size = briefs_xattr_hdr_size(version);
-
-		if (bh == first_bh) {
-			payload_start = frag_off;
-		} else if (flags & BRIEFS_XATTR_FLAG_CONT) {
-			payload_start = hdr_size;
-		} else {
-			/* A non-continuation block in the middle of a value is corrupt. */
-			ret = -EIO;
+		ret = xattr_span_copy(bh, bh == first_bh, frag_off, value,
+				      copied, value_len, &take);
+		if (ret) {
 			brelse(bh);
 			bh = NULL;
 			break;
 		}
-
-		if (payload_start > used) {
-			ret = -EIO;
-			brelse(bh);
-			bh = NULL;
-			break;
-		}
-		avail = used - payload_start;
-		take = min(avail, value_len - copied);
-		if (take == 0) {
-			ret = -EIO;
-			brelse(bh);
-			bh = NULL;
-			break;
-		}
-		memcpy(value + copied, bh->b_data + payload_start, take);
 		copied += take;
 
 		if (copied >= value_len) {
@@ -308,21 +321,18 @@ static int xattr_copy_value(struct super_block *sb, struct buffer_head *first_bh
 			break;
 		}
 
-		{
-			struct buffer_head *next = briefs_xattr_chain_next(sb, bh);
-
-			if (IS_ERR(next)) {
-				ret = PTR_ERR(next);
-				bh = NULL;
-				break;
-			}
-			if (!next) {
-				ret = -EIO;
-				bh = NULL;
-				break;
-			}
-			bh = next;
+		next = briefs_xattr_chain_next(sb, bh);
+		if (IS_ERR(next)) {
+			ret = PTR_ERR(next);
+			bh = NULL;
+			break;
 		}
+		if (!next) {
+			ret = -EIO;
+			bh = NULL;
+			break;
+		}
+		bh = next;
 	}
 
 	return ret;
@@ -645,6 +655,7 @@ static int xattr_chain_load_value(struct xattr_chain *chain, u32 entry_block,
 				  void **out_value, u32 value_len)
 {
 	void *value;
+	int ret;
 	u32 copied = 0;
 	u32 frag_off = le16_to_cpu(e->value_offset);
 	u32 block_idx = entry_block;
@@ -660,8 +671,7 @@ static int xattr_chain_load_value(struct xattr_chain *chain, u32 entry_block,
 
 	while (copied < value_len) {
 		struct buffer_head *bh = chain->bhs[block_idx];
-		u32 version, used, hdr_size, flags;
-		u32 payload_start, avail, take;
+		u32 take;
 
 		/* value_offset == 0 with a non-empty value means the value starts in
 		 * the next continuation block.
@@ -674,29 +684,12 @@ static int xattr_chain_load_value(struct xattr_chain *chain, u32 entry_block,
 			continue;
 		}
 
-		xattr_header_load(bh->b_data, &version, &used, NULL, NULL, &flags);
-		hdr_size = briefs_xattr_hdr_size(version);
-
-		if (block_idx == entry_block) {
-			payload_start = frag_off;
-		} else if (flags & BRIEFS_XATTR_FLAG_CONT) {
-			payload_start = hdr_size;
-		} else {
+		ret = xattr_span_copy(bh, block_idx == entry_block, frag_off,
+				      value, copied, value_len, &take);
+		if (ret) {
 			kfree(value);
-			return -EIO;
+			return ret;
 		}
-
-		if (payload_start > used) {
-			kfree(value);
-			return -EIO;
-		}
-		avail = used - payload_start;
-		take = min(avail, value_len - copied);
-		if (take == 0) {
-			kfree(value);
-			return -EIO;
-		}
-		memcpy(value + copied, bh->b_data + payload_start, take);
 		copied += take;
 
 		if (copied >= value_len)
