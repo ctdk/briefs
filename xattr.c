@@ -828,7 +828,6 @@ static void briefs_xattr_free_block_locked(struct inode *inode)
 {
 	struct briefs_sb_info *bsi = inode->i_sb->s_fs_info;
 	struct briefs_inode_info *binfo = briefs_i(inode);
-	struct briefs_disk_inode disk_di;
 	u64 old_block;
 
 	old_block = binfo->disk_inode.xattr_offset;
@@ -842,11 +841,10 @@ static void briefs_xattr_free_block_locked(struct inode *inode)
 	binfo->disk_inode.xattr_offset = 0;
 	binfo->disk_inode.xattr_size = 0;
 	briefs_sync_inode_times(inode, &binfo->disk_inode);
-	briefs_cpu_inode_to_disk(&binfo->disk_inode, &disk_di);
 	briefs_persist_disk_inode(inode->i_sb, inode->i_ino,
 				  &binfo->disk_inode, false);
 	if (bsi->journal && !bsi->journal->in_replay)
-		briefs_journal_inode_full(bsi->journal, inode, &disk_di);
+		briefs_journal_current_inode(bsi->journal, inode);
 
 	briefs_xattr_free_chain_locked(inode, old_block);
 }
@@ -954,7 +952,6 @@ int briefs_xattr_set(struct inode *inode, const char *name,
 	struct xattr_block_desc **descs = NULL;
 	u64 *rel_blocks = NULL, *abs_blocks = NULL;
 	struct buffer_head **bhs = NULL;
-	struct briefs_disk_inode disk_di;
 	u32 n = 0, nblocks = 0;
 	size_t name_len;
 	bool removing = !value;
@@ -1184,10 +1181,9 @@ int briefs_xattr_set(struct inode *inode, const char *name,
 		le32_to_cpu(((struct briefs_xattr_header *)bhs[0]->b_data)->used_size);
 	inode_set_ctime_to_ts(inode, current_time(inode));
 	briefs_sync_inode_times(inode, &binfo->disk_inode);
-	briefs_cpu_inode_to_disk(&binfo->disk_inode, &disk_di);
 	briefs_persist_disk_inode(sb, inode->i_ino, &binfo->disk_inode, false);
 	if (bsi->journal && !bsi->journal->in_replay)
-		briefs_journal_inode_full(bsi->journal, inode, &disk_di);
+		briefs_journal_current_inode(bsi->journal, inode);
 
 	/* Drop buffer references now that the chain is published. */
 	for (i = 0; i < nblocks; i++) {

@@ -445,7 +445,6 @@ int briefs_append_extent(struct super_block *sb, struct briefs_inode *di,
 	struct briefs_sb_info *bsi = sb->s_fs_info;
 	struct briefs_inode_info *binfo =
 		container_of(di, struct briefs_inode_info, disk_inode);
-	struct briefs_disk_inode disk_di;
 	int ret;
 
 	ret = briefs_append_extent_nojournal(sb, di, ext);
@@ -453,8 +452,7 @@ int briefs_append_extent(struct super_block *sb, struct briefs_inode *di,
 		return ret;
 
 	/* Log a full snapshot so replay restores extent metadata exactly. */
-	briefs_cpu_inode_to_disk(di, &disk_di);
-	briefs_journal_inode_full(bsi->journal, &binfo->vfs_inode, &disk_di);
+	briefs_journal_current_inode(bsi->journal, &binfo->vfs_inode);
 	return 0;
 }
 

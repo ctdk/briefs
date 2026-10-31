@@ -299,13 +299,7 @@ int briefs_add_dir_entry(struct inode *dir, const char *name, size_t name_len, u
 		 * root).  Replaying INODE_FULL is idempotent, so the redundant
 		 * record later written by update_parent_dir() is harmless.
 		 */
-		{
-			struct briefs_disk_inode disk_di;
-
-			briefs_cpu_inode_to_disk(&binfo->disk_inode, &disk_di);
-			briefs_journal_inode_full(briefs_sb(dir->i_sb)->journal,
-						 dir, &disk_di);
-		}
+		briefs_journal_current_inode(briefs_sb(dir->i_sb)->journal, dir);
 	}
 
 	ret = briefs_trie_insert(dir->i_sb, &binfo->disk_inode,
@@ -1306,16 +1300,9 @@ static int briefs_rename_whiteout(struct mnt_idmap *idmap,
 	 * before a lookup can resolve the old name to it.  The whiteout's
 	 * on-disk inode is stable after briefs_new_inode (no extents, no
 	 * parent_inode for a chardev), so this snapshot is final. */
-	{
-		struct briefs_inode_info *wbinfo = briefs_i(whiteout_inode);
-		struct briefs_disk_inode disk_di;
-
-		briefs_cpu_inode_to_disk(&wbinfo->disk_inode, &disk_di);
-		ret = briefs_journal_inode_full(bsi->journal, whiteout_inode,
-						&disk_di);
-		if (ret)
-			goto fail_whiteout_inode;
-	}
+	ret = briefs_journal_current_inode(bsi->journal, whiteout_inode);
+	if (ret)
+		goto fail_whiteout_inode;
 
 	/* 3. Repoint the old entry to the whiteout in place (no allocation). */
 	ret = briefs_repoint_dir_entry(old_dir, old_dentry->d_name.name,

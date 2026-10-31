@@ -135,16 +135,9 @@ int briefs_fsync(struct file *file, loff_t start, loff_t end, int datasync) {
 	 * pending-slot producers, leaving the slot stale and replaying a stale
 	 * inode over this fsync's state.
 	 */
-	{
-		struct briefs_disk_inode disk_di;
-		struct briefs_inode_info *binfo = briefs_i(inode);
-
-		briefs_cpu_inode_to_disk(&binfo->disk_inode, &disk_di);
-
-		ret = briefs_journal_inode_full(bsi->journal, inode, &disk_di);
-		if (ret)
-			return ret;
-	}
+	ret = briefs_journal_current_inode(bsi->journal, inode);
+	if (ret)
+		return ret;
 
 	/*
 	 * Flush the journal, then drain the journal-owned pinned metadata set.
@@ -389,7 +382,6 @@ int briefs_fileattr_set(struct mnt_idmap *idmap, struct dentry *dentry,
 	struct inode *inode = d_inode(dentry);
 	struct briefs_sb_info *bsi = inode->i_sb->s_fs_info;
 	struct briefs_inode_info *binfo = briefs_i(inode);
-	struct briefs_disk_inode disk_di;
 	u32 old_flags, new_flags, changed;
 	unsigned int new_iflags;
 	int ret;
@@ -441,8 +433,7 @@ int briefs_fileattr_set(struct mnt_idmap *idmap, struct dentry *dentry,
 	mark_inode_dirty(inode);
 
 	/* Journal a full snapshot so the change survives crash+replay. */
-	briefs_cpu_inode_to_disk(&binfo->disk_inode, &disk_di);
-	ret = briefs_journal_inode_full(bsi->journal, inode, &disk_di);
+	ret = briefs_journal_current_inode(bsi->journal, inode);
 	if (ret) {
 		/* Roll back on journal failure so in-memory and on-disk match. */
 		binfo->disk_inode.user_flags = old_flags;
@@ -551,11 +542,7 @@ static int briefs_promote_inline_data(struct inode *inode)
 	inode->i_blocks = (BRIEFS_BLOCK_SIZE / 512);
 
 	briefs_journal_extent_alloc(bsi->journal, inode->i_ino, 0, phys, 1, 0);
-	{
-		struct briefs_disk_inode disk_di;
-		briefs_cpu_inode_to_disk(&binfo->disk_inode, &disk_di);
-		briefs_journal_inode_full(bsi->journal, inode, &disk_di);
-	}
+	briefs_journal_current_inode(bsi->journal, inode);
 	briefs_persist_disk_inode(inode->i_sb, inode->i_ino, &binfo->disk_inode, false);
 
 	pr_debug("briefs: promoted inline inode %lu to block %llu\n",

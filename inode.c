@@ -811,10 +811,7 @@ int briefs_finish_create(struct inode *dir, struct dentry *dentry,
 	 * so re-applying this when writeback also reached the block is harmless.
 	 */
 	{
-		struct briefs_inode_info *cbinfo = briefs_i(inode);
-		struct briefs_disk_inode disk_di;
-		briefs_cpu_inode_to_disk(&cbinfo->disk_inode, &disk_di);
-		ret = briefs_journal_inode_full(bsi->journal, inode, &disk_di);
+		ret = briefs_journal_current_inode(bsi->journal, inode);
 		if (ret) {
 			pr_err("briefs: failed to journal new inode %lu: %d\n",
 			       (unsigned long)inode->i_ino, ret);

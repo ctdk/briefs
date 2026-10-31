@@ -514,6 +514,23 @@ static inline void briefs_persist_and_journal_inode_warn(struct super_block *sb,
 				    (unsigned long)vfs_inode->i_ino);
 }
 
+/*
+ * briefs_journal_current_inode - journal a full snapshot of @inode's in-memory
+ * disk inode.
+ *
+ * Bundles the cpu_inode_to_disk + journal_inode_full pair every metadata
+ * mutator uses.  briefs_journal_inode_full() ignores a NULL journal and an
+ * in-replay journal, so callers need no guard.
+ */
+static inline int briefs_journal_current_inode(struct briefs_journal *j,
+					       struct inode *inode)
+{
+	struct briefs_disk_inode disk_di;
+
+	briefs_cpu_inode_to_disk(&briefs_i(inode)->disk_inode, &disk_di);
+	return briefs_journal_inode_full(j, inode, &disk_di);
+}
+
 /* Flush pending inode snapshots to the journal. Called at syscall boundaries
  * (e.g., end of setattr, fallocate, punch_hole) and by briefs_journal_sync()
  * to ensure all pending snapshots are durable before returning.
