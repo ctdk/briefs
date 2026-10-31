@@ -488,8 +488,10 @@ int briefs_trie_create_root(struct super_block *sb, struct briefs_inode *di)
  * the mount.
  *
  * Returns 0 (with *@visited_out set) or -ENOMEM.  Shared by the two
- * replay-only trie scans: briefs_trie_seed_pool() (partial-page pool seeding)
- * and briefs_trie_mark_referenced_blocks() (owner-map marking).
+ * replay-only trie scans -- briefs_trie_seed_pool() (partial-page pool
+ * seeding) and briefs_trie_mark_referenced_blocks() (owner-map marking) --
+ * and by the eviction free walk, which collects refs and frees them after
+ * the walk.
  */
 typedef int (*trie_walk_visit_fn)(struct super_block *sb, u64 ref,
 				  struct briefs_trie_page *page,
@@ -525,7 +527,7 @@ static int trie_walk_reachable(struct super_block *sb, u64 root_ref,
 		u64 ref, child, sib;
 
 		if (visited >= cap) {
-			pr_warn("briefs: replay trie walk: visited cap %llu hit (corrupt trie? root=%llu); aborting walk\n",
+			pr_warn("briefs: trie walk: visited cap %llu hit (corrupt trie? root=%llu); aborting walk\n",
 				(unsigned long long)cap, (unsigned long long)root_ref);
 			break;
 		}
@@ -1662,24 +1664,46 @@ out:
  * across I/O can cause deadlocks when multiple threads pile up waiting for
  * sync completion.
  */
+struct trie_collect_ctx {
+	u64 *refs;
+	unsigned int count;
+	unsigned int cap;
+};
+
+static int trie_collect_ref(struct super_block *sb, u64 ref,
+			    struct briefs_trie_page *page,
+			    struct briefs_trie_node *node, void *arg)
+{
+	struct trie_collect_ctx *ctx = arg;
+
+	(void)sb;
+	(void)page;
+	(void)node;
+
+	if (ctx->count == ctx->cap) {
+		unsigned int new_cap = ctx->cap ? ctx->cap * 2 : 1024;
+		u64 *new_refs = vmalloc_array(new_cap, sizeof(u64));
+
+		if (!new_refs)
+			return -ENOMEM;
+		if (ctx->refs) {
+			memcpy(new_refs, ctx->refs, ctx->count * sizeof(u64));
+			vfree(ctx->refs);
+		}
+		ctx->refs = new_refs;
+		ctx->cap = new_cap;
+	}
+	ctx->refs[ctx->count++] = ref;
+	return 0;
+}
+
 void briefs_trie_free_all(struct super_block *sb, struct briefs_inode *di)
 {
 	struct briefs_sb_info *bsi;
-	struct trie_stack_entry {
-		u64 ref;
-		int state;
-	} *stack;
-	int sp, stack_cap;
-
-	/*
-	 * Collect refs to free in a dynamically grown array. We use vmalloc
-	 * because the array can be large for deep/wide directory trees.
-	 */
-	struct {
-		u64 *refs;
-		int count;
-		int cap;
-	} to_free = { NULL, 0, 0 };
+	struct trie_collect_ctx ctx = { NULL, 0, 0 };
+	u64 visited = 0;
+	unsigned int i;
+	int ret;
 
 	/*
 	 * Check if sb_info is valid before starting the free. During teardown,
@@ -1695,131 +1719,29 @@ void briefs_trie_free_all(struct super_block *sb, struct briefs_inode *di)
 	if (TRIE_REF_IS_NULL(di->dir_trie_root))
 		return;
 
-	stack_cap = 512;
-	stack = __vmalloc(stack_cap * sizeof(*stack), GFP_KERNEL);
-	if (!stack) {
-		pr_err("briefs: failed to allocate trie free stack\n");
-		return;
-	}
+	/*
+	 * Walk the reachable nodes with the shared iterator (dedup + cycle
+	 * backstop) and collect the refs.  The visitor must not free anything:
+	 * the walk reads the node's child/sibling links after it returns, and
+	 * freeing a page under it would be a use-after-free.
+	 */
+	ret = trie_walk_reachable(sb, di->dir_trie_root, trie_collect_ref,
+				  &ctx, &visited);
+	if (ret)
+		pr_err("briefs: trie free_all walk failed: %d\n", ret);
 
-	sp = 0;
-	stack[sp].ref = di->dir_trie_root;
-	stack[sp].state = 0;
-	sp++;
-
-	/* Phase 1: Walk the trie and collect all node refs to free */
-	while (sp > 0) {
-		u64 ref;
-		int state;
-		struct buffer_head *bh;
-		struct briefs_trie_page *page;
-		struct briefs_trie_node *node;
-
-		ref = stack[sp - 1].ref;
-		state = stack[sp - 1].state;
-
-		if (state == 1) {
-			/* Already visited children - just record this ref for later free */
-			if (to_free.count >= to_free.cap) {
-				/* Grow the array */
-				int new_cap = to_free.cap == 0 ? 1024 : to_free.cap * 2;
-				u64 *new_refs = vmalloc_array(new_cap, sizeof(u64));
-				if (!new_refs) {
-					pr_err("briefs: failed to grow trie free list\n");
-					vfree(stack);
-					vfree(to_free.refs);
-					return;
-				}
-				if (to_free.refs && to_free.count > 0) {
-					memcpy(new_refs, to_free.refs, to_free.count * sizeof(u64));
-					vfree(to_free.refs);
-				}
-				to_free.refs = new_refs;
-				to_free.cap = new_cap;
-			}
-			to_free.refs[to_free.count++] = ref;
-			sp--;
-			continue;
-		}
-
-		if (trie_read_node(sb, ref, &bh, &page, &node) != 0) {
-			sp--;
-			continue;
-		}
-
-		stack[sp - 1].state = 1;
-
-		{
-			u64 child = trie_node_first_child(node);
-			int sibling_count = 0;
-			while (!TRIE_REF_IS_NULL(child)) {
-				struct buffer_head *cbh;
-				struct briefs_trie_page *cpage;
-				struct briefs_trie_node *cn;
-				u64 next;
-
-				/* Detect potential infinite loop from corrupted sibling chain */
-				if (++sibling_count > 1000) {
-					pr_err("briefs: trie sibling chain too long (corrupted?) at ref %llu\n",
-					       (unsigned long long)child);
-					WARN_ON(1);
-					break;
-				}
-
-				/* Validate the sibling ref before dereferencing */
-				if (briefs_validate_trie_ref(sb, child) != 0) {
-					pr_err("briefs: invalid trie ref %llu in sibling chain\n",
-					       (unsigned long long)child);
-					break;
-				}
-
-				if (trie_read_node(sb, child, &cbh, &cpage, &cn) != 0)
-					break;
-				next = trie_node_next_sibling(cn);
-
-				/* Detect cycles: next should not point back to current or earlier sibling */
-				if (next == child) {
-					pr_err("briefs: trie sibling cycle detected at ref %llu\n",
-					       (unsigned long long)child);
-					WARN_ON(1);
-					brelse(cbh);
-					break;
-				}
-
-				brelse(cbh);
-
-				if (sp < 512) {
-					stack[sp].ref = child;
-					stack[sp].state = 0;
-					sp++;
-				}
-				child = next;
-			}
-		}
-
-		brelse(bh);
-	}
-
-	vfree(stack);
 	di->dir_trie_root = 0;
 
 	/*
-	 * Phase 2: Free all collected refs. This is done AFTER releasing trie_lock
-	 * (the caller already released it before calling us, or we're in evict where
-	 * no concurrent access is possible). Each free may call sync_dirty_buffer
-	 * which can sleep waiting for I/O.
-	 *
-	 * Note: briefs_trie_free_node expects to be called without trie_lock held
-	 * when used from this deferred free path. The trie structure is already
-	 * fully torn down at this point - we're just freeing the blocks.
+	 * Free all collected refs AFTER the walk.  This runs without trie_lock
+	 * (the caller released it, or we are in evict where no concurrent access
+	 * is possible): each free may call sync_dirty_buffer() and sleep.
 	 */
-	{
-		int i;
-		for (i = 0; i < to_free.count; i++) {
-			briefs_trie_free_node(sb, to_free.refs[i]);
-		}
-		vfree(to_free.refs);
-	}
+	for (i = 0; i < ctx.count; i++)
+		briefs_trie_free_node(sb, ctx.refs[i]);
+	vfree(ctx.refs);
+
+	pr_debug("briefs: trie free_all released %llu nodes\n", visited);
 }
 
 /*
