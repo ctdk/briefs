@@ -101,6 +101,57 @@ static void briefs_cleanup_bsi_journal(struct briefs_sb_info *bsi)
 	bsi->journal = NULL;
 }
 
+/* Teardown stages for briefs_teardown_bsi(); applied in this order. */
+#define BRIEFS_TD_WQ		(1u << 0)
+#define BRIEFS_TD_JOURNAL	(1u << 1)
+#define BRIEFS_TD_ALLOC		(1u << 2)
+#define BRIEFS_TD_SB_BH		(1u << 3)
+#define BRIEFS_TD_PCPU		(1u << 4)
+#define BRIEFS_TD_ALL		(BRIEFS_TD_WQ | BRIEFS_TD_JOURNAL | \
+				 BRIEFS_TD_ALLOC | BRIEFS_TD_SB_BH | \
+				 BRIEFS_TD_PCPU)
+
+/*
+ * briefs_teardown_bsi - release a subset of the per-superblock resources.
+ *
+ * Stages are applied in a fixed order (workqueue, journal, allocators,
+ * superblock buffer, per-cpu stats) so put_super and fill_super's error path
+ * cannot drift.  The trie-prefetch workqueue must go first: its workers read
+ * trie pages through the superblock.  Every stage tolerates partially
+ * initialized state and is idempotent.
+ */
+static void briefs_teardown_bsi(struct briefs_sb_info *bsi, unsigned int stages)
+{
+	if (!bsi)
+		return;
+
+	if (stages & BRIEFS_TD_WQ) {
+		if (bsi->trie_prefetch_wq) {
+			destroy_workqueue(bsi->trie_prefetch_wq);
+			bsi->trie_prefetch_wq = NULL;
+		}
+	}
+	if (stages & BRIEFS_TD_JOURNAL)
+		briefs_cleanup_bsi_journal(bsi);
+	if (stages & BRIEFS_TD_ALLOC) {
+		if (bsi->alloc.l0)
+			briefs_alloc_cleanup(&bsi->alloc);
+		if (bsi->inode_alloc.l0)
+			briefs_alloc_cleanup(&bsi->inode_alloc);
+	}
+	if (stages & BRIEFS_TD_SB_BH) {
+		if (bsi->sb_bh) {
+			brelse(bsi->sb_bh);
+			bsi->sb_bh = NULL;
+			bsi->sb = NULL;
+		}
+	}
+	if (stages & BRIEFS_TD_PCPU) {
+		free_percpu(bsi->verify_stats);
+		bsi->verify_stats = NULL;
+	}
+}
+
 /* ---- fs_context-based mount option handling ----------------------------- */
 
 /* Per-mount parsed options carried through fs_context (initial mount and
@@ -609,17 +660,14 @@ int briefs_fill_super(struct super_block *sb, struct fs_context *fc) {
 
 	out_no_journal:
 	pr_err("briefs: journal init failed.\n");
-	briefs_cleanup_bsi_journal(bsi);
 	goto out_release;
 
 out_no_root:
 	pr_err("briefs: get root inode failed.\n");
-	briefs_cleanup_bsi_journal(bsi);
 	goto out_release;
 
 out_iput:
 	iput(root_inode);
-	briefs_cleanup_bsi_journal(bsi);
 	goto out_release;
 
 out_no_fs:
@@ -651,16 +699,7 @@ out_bad_sb:
 	pr_err("BrieFS: unable to read superblock.\n");
 
 out:
-	/* Clean up allocators if initialized */
-	if (bsi) {
-		if (bsi->trie_prefetch_wq)
-			destroy_workqueue(bsi->trie_prefetch_wq);
-		if (bsi->alloc.l0)
-			briefs_alloc_cleanup(&bsi->alloc);
-		if (bsi->inode_alloc.l0)
-			briefs_alloc_cleanup(&bsi->inode_alloc);
-		free_percpu(bsi->verify_stats);
-	}
+	briefs_teardown_bsi(bsi, BRIEFS_TD_ALL);
 	sb->s_fs_info = NULL;
 	kfree(bsi);
 	pr_debug("briefs: fill_super returning %d\n", ret);
@@ -677,10 +716,7 @@ void briefs_put_super(struct super_block *sb) {
 		/* Drain the trie-prefetch cascade FIRST: its workers
 		 * blocking-read trie pages through the sb, so they must
 		 * all complete before any teardown below. */
-		if (bsi->trie_prefetch_wq) {
-			destroy_workqueue(bsi->trie_prefetch_wq);
-			bsi->trie_prefetch_wq = NULL;
-		}
+		briefs_teardown_bsi(bsi, BRIEFS_TD_WQ);
 
 		/* Quiesce observability surfaces before tearing bsi down so no
 		 * debugfs/sysfs/proc reader races with the journal/alloc/sb_bh
@@ -817,11 +853,7 @@ void briefs_put_super(struct super_block *sb) {
 			briefs_journal_sync_superblock(bsi->journal);
 
 		pr_debug("briefs: cleaning up journal\n");
-		if (bsi->journal) {
-			briefs_journal_cleanup(bsi->journal);
-			kfree(bsi->journal);
-			bsi->journal = NULL;
-		}
+		briefs_teardown_bsi(bsi, BRIEFS_TD_JOURNAL);
 
 		pr_debug("briefs: syncing inode allocator\n");
 		briefs_alloc_sync(&bsi->inode_alloc);
@@ -852,18 +884,11 @@ void briefs_put_super(struct super_block *sb) {
 		evict_inodes(sb);
 
 		pr_debug("briefs: calling alloc_cleanup\n");
-		briefs_alloc_cleanup(&bsi->alloc);
-		briefs_alloc_cleanup(&bsi->inode_alloc);
+		briefs_teardown_bsi(bsi, BRIEFS_TD_ALLOC);
 		pr_debug("briefs: alloc_cleanup done\n");
 
-		if (bsi->sb_bh) {
-			brelse(bsi->sb_bh);
-			bsi->sb_bh = NULL;
-			bsi->sb = NULL;
-		}
-
-		free_percpu(bsi->verify_stats);
-		bsi->verify_stats = NULL;
+		briefs_teardown_bsi(bsi, BRIEFS_TD_SB_BH);
+		briefs_teardown_bsi(bsi, BRIEFS_TD_PCPU);
 	}
 
 	briefs_trie_cleanup_state(sb);
