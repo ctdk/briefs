@@ -1418,11 +1418,15 @@ int briefs_btree_walk_extents_unlocked(struct super_block *sb,
 
 /* ---------- free + drain ---------- */
 
-/* Recursive free of a subtree: free data blocks of leaf extents, then free all
- * node blocks (leaves and internal). @cap bounds the number of nodes visited as
- * a guard against corrupt/cyclic trees. */
-static void btree_free_subtree(struct super_block *sb, struct briefs_inode *di,
-			       u64 block, u64 *cap)
+/*
+ * Unlink a subtree: free every node block, and optionally the data extents its
+ * leaves reference (true for an inode teardown, false for a rebuild that will
+ * re-insert the kept extents).  @cap bounds the nodes visited as a guard
+ * against corrupt or cyclic trees.
+ */
+static void btree_unlink_subtree(struct super_block *sb,
+				 struct briefs_inode *di, u64 block,
+				 u64 *cap, bool free_data_extents)
 {
 	struct briefs_sb_info *bsi = sb->s_fs_info;
 	struct buffer_head *bh;
@@ -1438,31 +1442,51 @@ static void btree_free_subtree(struct super_block *sb, struct briefs_inode *di,
 		return;
 
 	if (btree_node_is_leaf(node)) {
-		n = le16_to_cpu(node->hdr.num_keys);
-		for (i = 0; i < n; i++) {
-			struct briefs_extent ext;
-			briefs_disk_extent_to_cpu(&node->u.leaf.extents[i], &ext);
-			if (ext.len > 0 && ext.phys > 0) {
-				briefs_journal_extent_free(bsi->journal,
-							   di->inode_number,
-							   ext.offset, ext.phys,
-							   ext.len);
-				briefs_free_blocks_range(bsi, ext.phys, ext.len);
+		if (free_data_extents) {
+			n = le16_to_cpu(node->hdr.num_keys);
+			for (i = 0; i < n; i++) {
+				struct briefs_extent ext;
+
+				briefs_disk_extent_to_cpu(&node->u.leaf.extents[i],
+							  &ext);
+				if (ext.len > 0 && ext.phys > 0) {
+					briefs_journal_extent_free(bsi->journal,
+								   di->inode_number,
+								   ext.offset,
+								   ext.phys, ext.len);
+					briefs_free_blocks_range(bsi, ext.phys,
+								 ext.len);
+				}
 			}
 		}
 	} else {
 		n = le16_to_cpu(node->hdr.num_keys);
 		for (i = 0; i < n; i++)
-			btree_free_subtree(sb, di,
-				le64_to_cpu(node->u.internal.idx[i].child), cap);
-		btree_free_subtree(sb, di,
-			le64_to_cpu(node->u.internal.trailing_child), cap);
+			btree_unlink_subtree(sb, di,
+				le64_to_cpu(node->u.internal.idx[i].child),
+				cap, free_data_extents);
+		btree_unlink_subtree(sb, di,
+			le64_to_cpu(node->u.internal.trailing_child),
+			cap, free_data_extents);
 	}
 
 	brelse(bh);
 
 	briefs_journal_extent_free(bsi->journal, 0, 0, block, 1);
 	briefs_free_block(&bsi->alloc, abs_to_data(bsi->sb, block));
+}
+
+/*
+ * Bound a subtree walk by a generous multiple of the extent count (each node
+ * holds up to 126 extents, so nodes <= extents + height).
+ */
+static u64 btree_subtree_cap(const struct briefs_inode *di)
+{
+	u64 cap = di->num_extents_total + 16;
+
+	if (cap > (1ull << 20))
+		cap = 1ull << 20;
+	return cap;
 }
 
 void briefs_btree_free_all(struct super_block *sb, struct briefs_inode *di)
@@ -1489,49 +1513,8 @@ void briefs_btree_free_all(struct super_block *sb, struct briefs_inode *di)
 	if (di->extent_inline_base == 0)
 		return;
 
-	/* Bound the walk by a generous multiple of the extent count (each node
-	 * holds up to 126 extents, so nodes <= extents/1 + height). */
-	cap = di->num_extents_total + 16;
-	if (cap > (1ull << 20))
-		cap = 1ull << 20;
-	btree_free_subtree(sb, di, di->extent_inline_base, &cap);
-}
-
-/* Like btree_free_subtree but frees only the tree NODE blocks (leaves +
- * internal), not the data extents the leaves reference. Used by the
- * truncate/punch rebuild: the kept extents' data blocks must survive so they
- * can be re-inserted into the new tree. */
-static void btree_free_nodes_only_subtree(struct super_block *sb,
-					   struct briefs_inode *di, u64 block,
-					   u64 *cap)
-{
-	struct briefs_sb_info *bsi = sb->s_fs_info;
-	struct buffer_head *bh;
-	struct briefs_extent_btree_node *node;
-	int i, n;
-
-	if (block == 0 || *cap == 0)
-		return;
-	(*cap)--;
-
-	node = btree_read_node(sb, block, false, false, &bh);
-	if (!node)
-		return;
-
-	if (!btree_node_is_leaf(node)) {
-		n = le16_to_cpu(node->hdr.num_keys);
-		for (i = 0; i < n; i++)
-			btree_free_nodes_only_subtree(sb, di,
-				le64_to_cpu(node->u.internal.idx[i].child), cap);
-		btree_free_nodes_only_subtree(sb, di,
-			le64_to_cpu(node->u.internal.trailing_child), cap);
-	}
-	/* Leaf: free the node block only (NOT its data extents). */
-
-	brelse(bh);
-
-	briefs_journal_extent_free(bsi->journal, 0, 0, block, 1);
-	briefs_free_block(&bsi->alloc, abs_to_data(bsi->sb, block));
+	cap = btree_subtree_cap(di);
+	btree_unlink_subtree(sb, di, di->extent_inline_base, &cap, true);
 }
 
 /* Free every B-tree NODE block (leaves + internal levels) but leave the data
@@ -1546,10 +1529,8 @@ void briefs_btree_free_nodes_only(struct super_block *sb, struct briefs_inode *d
 	if (di->extent_inline_base == 0)
 		return;
 
-	cap = di->num_extents_total + 16;
-	if (cap > (1ull << 20))
-		cap = 1ull << 20;
-	btree_free_nodes_only_subtree(sb, di, di->extent_inline_base, &cap);
+	cap = btree_subtree_cap(di);
+	btree_unlink_subtree(sb, di, di->extent_inline_base, &cap, false);
 }
 
 /* ---------- range delete (truncate / punch hole) ---------- */
