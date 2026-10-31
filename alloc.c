@@ -262,6 +262,20 @@ static void briefs_propagate_l2_zero(struct briefs_alloc *alloc, u64 w2)
 }
 
 /*
+ * Set the L1/L0 summary bits for an L2 word that was all-zero and is no
+ * longer.  Caller holds alloc->lock and has already set the L2 bit(s).
+ */
+static void briefs_propagate_l2_nonzero(struct briefs_alloc *alloc, u64 w2)
+{
+	u64 w1 = w2 / 64;
+	u64 b1 = w2 % 64;
+
+	alloc->l1[w1] |= (1ULL << b1);
+	if (alloc->l1[w1] == (1ULL << b1))
+		alloc->l0[w1 / 64] |= (1ULL << (w1 % 64));
+}
+
+/*
  * Allocate a single free block.
  * Returns data-relative block number, or 0 if no space.
  */
@@ -869,11 +883,8 @@ void briefs_free_block(struct briefs_alloc *alloc, u64 rel_block)
 		alloc->first_free_w2 = p.w2;
 
 	/* Propagate upward if word was all-zero */
-	if (alloc->l2[p.w2] == (1ULL << p.b2)) {
-		alloc->l1[p.w1] |= (1ULL << p.b1);
-		if (alloc->l1[p.w1] == (1ULL << p.b1))
-			alloc->l0[p.w0] |= (1ULL << p.b0);
-	}
+	if (alloc->l2[p.w2] == (1ULL << p.b2))
+		briefs_propagate_l2_nonzero(alloc, p.w2);
 	mutex_unlock(&alloc->lock);
 
 	briefs_discard_data_buffer(alloc, rel_block);
@@ -951,13 +962,8 @@ void briefs_free_blocks(struct briefs_alloc *alloc, u64 rel_start, u64 n)
 		/* propagate upward iff this word was fully allocated and is now
 		 * not (mirrors briefs_free_block's == (1<<b2) check generalized
 		 * to a multi-bit set). */
-		if (before == 0 && alloc->l2[w2] != 0) {
-			u64 w1 = w2 / 64, b1 = w2 % 64;
-			u64 w0 = w1 / 64, b0 = w1 % 64;
-			alloc->l1[w1] |= (1ULL << b1);
-			if (alloc->l1[w1] == (1ULL << b1))
-				alloc->l0[w0] |= (1ULL << b0);
-		}
+		if (before == 0 && alloc->l2[w2] != 0)
+			briefs_propagate_l2_nonzero(alloc, w2);
 	}
 
 	alloc->free_count += freed;
