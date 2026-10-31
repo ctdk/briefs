@@ -143,16 +143,11 @@ static int briefs_df_superblock_show(struct seq_file *m, void *v)
 	return 0;
 }
 
-static int briefs_df_data_alloc_show(struct seq_file *m, void *v)
+/* Dump one allocator's counters.  The caller holds no allocator lock. */
+static int briefs_df_alloc_show(struct seq_file *m, struct briefs_alloc *a)
 {
-	struct super_block *sb = m->private;
-	struct briefs_sb_info *bsi = briefs_sb(sb);
-	struct briefs_alloc *a;
 	u64 bc, fc, rover;
 
-	if (!bsi)
-		return 0;
-	a = &bsi->alloc;
 	mutex_lock(&a->lock);
 	bc = a->block_count;
 	fc = a->free_count;
@@ -170,31 +165,18 @@ static int briefs_df_data_alloc_show(struct seq_file *m, void *v)
 	return 0;
 }
 
+static int briefs_df_data_alloc_show(struct seq_file *m, void *v)
+{
+	struct briefs_sb_info *bsi = briefs_sb(m->private);
+
+	return bsi ? briefs_df_alloc_show(m, &bsi->alloc) : 0;
+}
+
 static int briefs_df_inode_alloc_show(struct seq_file *m, void *v)
 {
-	struct super_block *sb = m->private;
-	struct briefs_sb_info *bsi = briefs_sb(sb);
-	struct briefs_alloc *a;
-	u64 bc, fc, rover;
+	struct briefs_sb_info *bsi = briefs_sb(m->private);
 
-	if (!bsi)
-		return 0;
-	a = &bsi->inode_alloc;
-	mutex_lock(&a->lock);
-	bc = a->block_count;
-	fc = a->free_count;
-	rover = a->rover_w0;
-	mutex_unlock(&a->lock);
-
-	seq_printf(m, "block_count=%llu\n", bc);
-	seq_printf(m, "free_count=%llu\n", fc);
-	seq_printf(m, "used_count=%llu\n", bc - fc);
-	seq_printf(m, "l0_words=%llu\n", a->l0_words);
-	seq_printf(m, "l1_words=%llu\n", a->l1_words);
-	seq_printf(m, "l2_words=%llu\n", a->l2_words);
-	seq_printf(m, "alloc_pool_start=%llu\n", a->alloc_pool_start);
-	seq_printf(m, "rover_w0=%llu\n", rover);
-	return 0;
+	return bsi ? briefs_df_alloc_show(m, &bsi->inode_alloc) : 0;
 }
 
 static int briefs_df_journal_show(struct seq_file *m, void *v)
