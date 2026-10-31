@@ -218,6 +218,50 @@ int briefs_alloc_init_at(struct briefs_alloc *alloc, struct super_block *sb,
 }
 
 /*
+ * Bit path for a data-relative block through the three allocator levels: bit
+ * b2 of L2 word w2, bit b1 of L1 word w1, bit b0 of L0 word w0.  A set bit
+ * means free at every level.
+ */
+struct briefs_bit_path {
+	u64 w2, b2;
+	u64 w1, b1;
+	u64 w0, b0;
+};
+
+static struct briefs_bit_path briefs_bit_path(u64 block)
+{
+	struct briefs_bit_path p;
+
+	p.w2 = block / 64;
+	p.b2 = block % 64;
+	p.w1 = p.w2 / 64;
+	p.b1 = p.w2 % 64;
+	p.w0 = p.w1 / 64;
+	p.b0 = p.w1 % 64;
+	return p;
+}
+
+/* Clear the parent's summary bit when an L1 word just became zero. */
+static void briefs_propagate_l1_zero(struct briefs_alloc *alloc, u64 w1)
+{
+	alloc->l0[w1 / 64] &= ~(1ULL << (w1 % 64));
+}
+
+/*
+ * Clear the L1/L0 summary bits for an L2 word that just became all-zero.
+ * Caller holds alloc->lock and has already verified alloc->l2[w2] == 0.
+ */
+static void briefs_propagate_l2_zero(struct briefs_alloc *alloc, u64 w2)
+{
+	u64 w1 = w2 / 64;
+	u64 b1 = w2 % 64;
+
+	alloc->l1[w1] &= ~(1ULL << b1);
+	if (alloc->l1[w1] == 0)
+		briefs_propagate_l1_zero(alloc, w1);
+}
+
+/*
  * Allocate a single free block.
  * Returns data-relative block number, or 0 if no space.
  */
@@ -264,11 +308,8 @@ static u64 __briefs_alloc_block(struct briefs_alloc *alloc, bool for_meta)
 		alloc->l2[0] &= ~1ULL;
 		alloc->free_count--;
 		briefs_mark_l2_dirty(alloc, 0);
-		if (alloc->l2[0] == 0) {
-			alloc->l1[0] &= ~1ULL;
-			if (alloc->l1[0] == 0)
-				alloc->l0[0] &= ~1ULL;
-		}
+		if (alloc->l2[0] == 0)
+			briefs_propagate_l2_zero(alloc, 0);
 	}
 
 	/* Next-fit: start the L0 scan at the rover and wrap around, so a
@@ -288,7 +329,7 @@ static u64 __briefs_alloc_block(struct briefs_alloc *alloc, bool for_meta)
 		}
 		l1_word = alloc->l1[w1_idx];
 		if (l1_word == 0) {
-			alloc->l0[w0] &= ~(1ULL << b0);
+			briefs_propagate_l1_zero(alloc, w1_idx);
 			continue;
 		}
 		b1 = __builtin_ctzll(l1_word);
@@ -302,9 +343,7 @@ static u64 __briefs_alloc_block(struct briefs_alloc *alloc, bool for_meta)
 		}
 		l2_word = alloc->l2[w2_idx];
 		if (l2_word == 0) {
-			alloc->l1[w1_idx] &= ~(1ULL << b1);
-			if (alloc->l1[w1_idx] == 0)
-				alloc->l0[w0] &= ~(1ULL << b0);
+			briefs_propagate_l2_zero(alloc, w2_idx);
 			continue;
 		}
 		b2 = __builtin_ctzll(l2_word);
@@ -323,11 +362,8 @@ static u64 __briefs_alloc_block(struct briefs_alloc *alloc, bool for_meta)
 		briefs_mark_l2_dirty(alloc, w2_idx);
 
 		/* Propagate upward if word went to zero */
-		if (alloc->l2[w2_idx] == 0) {
-			alloc->l1[w1_idx] &= ~(1ULL << b1);
-			if (alloc->l1[w1_idx] == 0)
-				alloc->l0[w0] &= ~(1ULL << b0);
-		}
+		if (alloc->l2[w2_idx] == 0)
+			briefs_propagate_l2_zero(alloc, w2_idx);
 
 		alloc->rover_w0 = w0;
 		mutex_unlock(&alloc->lock);
@@ -442,25 +478,6 @@ u64 briefs_alloc_block_high(struct briefs_alloc *alloc)
 }
 
 /*
- * Clear the L1/L0 summary bits for a single L2 word that just became all-zero.
- * Caller holds alloc->lock and has already verified alloc->l2[w2] == 0.
- * (briefs_alloc_block and briefs_reserve_block keep their own inline copies of
- * this propagation to avoid touching the hot single-block path; this helper is
- * used by briefs_alloc_blocks, which clears a run and may zero several words.)
- */
-static void briefs_propagate_l2_zero(struct briefs_alloc *alloc, u64 w2)
-{
-	u64 w1 = w2 / 64, b1 = w2 % 64, w0, b0;
-
-	alloc->l1[w1] &= ~(1ULL << b1);
-	if (alloc->l1[w1] == 0) {
-		w0 = w1 / 64;
-		b0 = w1 % 64;
-		alloc->l0[w0] &= ~(1ULL << b0);
-	}
-}
-
-/*
  * briefs_alloc_blocks - allocate a contiguous run of @n free blocks under one
  * alloc->lock.  Returns the starting data-relative block, or 0 on ENOSPC / no
  * contiguous run of length @n / @n == 0.  Block 0 is the failure sentinel
@@ -504,11 +521,8 @@ u64 briefs_alloc_blocks(struct briefs_alloc *alloc, u64 n)
 		alloc->l2[0] &= ~1ULL;
 		alloc->free_count--;
 		briefs_mark_l2_dirty(alloc, 0);
-		if (alloc->l2[0] == 0) {
-			alloc->l1[0] &= ~1ULL;
-			if (alloc->l1[0] == 0)
-				alloc->l0[0] &= ~1ULL;
-		}
+		if (alloc->l2[0] == 0)
+			briefs_propagate_l2_zero(alloc, 0);
 	}
 
 	/*
@@ -746,7 +760,7 @@ out:
  */
 void briefs_reserve_block(struct briefs_alloc *alloc, u64 rel_block)
 {
-	u64 w2, b2, w1, b1, w0, b0;
+	struct briefs_bit_path p;
 
 	mutex_lock(&alloc->lock);
 	if (!alloc || !alloc->l0 || rel_block >= alloc->block_count) {
@@ -754,30 +768,22 @@ void briefs_reserve_block(struct briefs_alloc *alloc, u64 rel_block)
 		return;
 	}
 
-	w2 = rel_block / 64;
-	b2 = rel_block % 64;
-	w1 = w2 / 64;
-	b1 = w2 % 64;
-	w0 = w1 / 64;
-	b0 = w1 % 64;
+	p = briefs_bit_path(rel_block);
 
 	/* If already allocated (bit already 0), nothing to do */
-	if (!(alloc->l2[w2] & (1ULL << b2))) {
+	if (!(alloc->l2[p.w2] & (1ULL << p.b2))) {
 		mutex_unlock(&alloc->lock);
 		return;
 	}
 
 	/* Clear the bit = mark allocated, update free count */
-	alloc->l2[w2] &= ~(1ULL << b2);
+	alloc->l2[p.w2] &= ~(1ULL << p.b2);
 	alloc->free_count--;
-	briefs_mark_l2_dirty(alloc, w2);
+	briefs_mark_l2_dirty(alloc, p.w2);
 
 	/* Propagate upward if word becomes all-zero */
-	if (alloc->l2[w2] == 0) {
-		alloc->l1[w1] &= ~(1ULL << b1);
-		if (alloc->l1[w1] == 0)
-			alloc->l0[w0] &= ~(1ULL << b0);
-	}
+	if (alloc->l2[p.w2] == 0)
+		briefs_propagate_l2_zero(alloc, p.w2);
 	mutex_unlock(&alloc->lock);
 }
 
@@ -824,7 +830,7 @@ static void briefs_discard_data_buffer(struct briefs_alloc *alloc, u64 rel_block
 
 void briefs_free_block(struct briefs_alloc *alloc, u64 rel_block)
 {
-	u64 w2, b2, w1, b1, w0, b0;
+	struct briefs_bit_path p;
 	struct briefs_sb_info *bsi = briefs_sb(alloc->sb);
 
 	/*
@@ -848,30 +854,25 @@ void briefs_free_block(struct briefs_alloc *alloc, u64 rel_block)
 		return;
 	}
 
-	w2 = rel_block / 64;
-	b2 = rel_block % 64;
-	w1 = w2 / 64;
-	b1 = w2 % 64;
-	w0 = w1 / 64;
-	b0 = w1 % 64;
+	p = briefs_bit_path(rel_block);
 
 	/* If already free, nothing to do */
-	if (alloc->l2[w2] & (1ULL << b2)) {
+	if (alloc->l2[p.w2] & (1ULL << p.b2)) {
 		mutex_unlock(&alloc->lock);
 		return;
 	}
 
-	alloc->l2[w2] |= (1ULL << b2);
+	alloc->l2[p.w2] |= (1ULL << p.b2);
 	alloc->free_count++;
-	briefs_mark_l2_dirty(alloc, w2);
-	if (w2 < alloc->first_free_w2)
-		alloc->first_free_w2 = w2;
+	briefs_mark_l2_dirty(alloc, p.w2);
+	if (p.w2 < alloc->first_free_w2)
+		alloc->first_free_w2 = p.w2;
 
 	/* Propagate upward if word was all-zero */
-	if (alloc->l2[w2] == (1ULL << b2)) {
-		alloc->l1[w1] |= (1ULL << b1);
-		if (alloc->l1[w1] == (1ULL << b1))
-			alloc->l0[w0] |= (1ULL << b0);
+	if (alloc->l2[p.w2] == (1ULL << p.b2)) {
+		alloc->l1[p.w1] |= (1ULL << p.b1);
+		if (alloc->l1[p.w1] == (1ULL << p.b1))
+			alloc->l0[p.w0] |= (1ULL << p.b0);
 	}
 	mutex_unlock(&alloc->lock);
 
@@ -1385,11 +1386,8 @@ void briefs_alloc_recompute_summaries(struct briefs_alloc *alloc)
 	 */
 	if (alloc->l2_words > 0 && (alloc->l2[0] & 1ULL)) {
 		alloc->l2[0] &= ~1ULL;
-		if (alloc->l2[0] == 0) {
-			alloc->l1[0] &= ~1ULL;
-			if (alloc->l1[0] == 0)
-				alloc->l0[0] &= ~1ULL;
-		}
+		if (alloc->l2[0] == 0)
+			briefs_propagate_l2_zero(alloc, 0);
 	}
 
 	alloc->free_count = 0;
