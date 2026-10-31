@@ -180,6 +180,26 @@ static bool xattr_block_is_cont(const void *block_data)
 	return (flags & BRIEFS_XATTR_FLAG_CONT) != 0;
 }
 
+/*
+ * xattr_chain_next_checked - advance a read walk to the next chain block,
+ * enforcing the chain bound.
+ *
+ * briefs_xattr_chain_next() releases @bh.  Returns NULL at end of chain or
+ * ERR_PTR(-EIO) when the bound is exceeded or the next block is unreadable.
+ * The loader keeps its blocks in an array and the free walk works on block
+ * numbers, so both keep their own advance.
+ */
+static struct buffer_head *xattr_chain_next_checked(struct super_block *sb,
+						    struct buffer_head *bh,
+						    u32 *visited)
+{
+	if (++*visited > BRIEFS_XATTR_MAX_CHAIN) {
+		brelse(bh);
+		return ERR_PTR(-EIO);
+	}
+	return briefs_xattr_chain_next(sb, bh);
+}
+
 /* Find an entry across the whole chain.  Returns the entry and its block in
  * @out_bh on success, or NULL if not found.  Returns ERR_PTR(-EIO) on chain
  * corruption; the caller must brelse @out_bh on success.
@@ -201,18 +221,6 @@ briefs_xattr_find(struct inode *inode, const char *name, size_t name_len,
 	while (bh) {
 		struct briefs_xattr_entry *e;
 
-		/*
-		 * Bound the chain walk: a cyclic or over-long chain (e.g. left
-		 * inconsistent by a metadata write error under a failing device)
-		 * would otherwise loop forever here.  BRIEFS_XATTR_MAX_CHAIN is
-		 * the same bound the write path enforces.
-		 */
-		if (++visited > BRIEFS_XATTR_MAX_CHAIN) {
-			brelse(bh);
-			*out_bh = ERR_PTR(-EIO);
-			return NULL;
-		}
-
 		if (!xattr_block_is_cont(bh->b_data))
 			e = briefs_xattr_find_in_block(bh, name, name_len);
 		else
@@ -223,7 +231,7 @@ briefs_xattr_find(struct inode *inode, const char *name, size_t name_len,
 			return e;
 		}
 
-		bh = briefs_xattr_chain_next(sb, bh);
+		bh = xattr_chain_next_checked(sb, bh, &visited);
 		if (IS_ERR(bh)) {
 			*out_bh = bh;
 			return NULL;
@@ -415,23 +423,16 @@ ssize_t briefs_xattr_list(struct dentry *dentry, char *buffer, size_t size)
 		u32 count, i, hdr_size;
 
 		/*
-		 * Bound the chain walk against a cyclic/over-long chain that a
-		 * metadata write error under a failing device may have left
-		 * inconsistent; without this an mkdir reading the parent's
-		 * default-ACL xattr chain can loop forever in an unkillable
-		 * kernel busy-loop (observed under generic/753).
+		 * The checked advance bounds the walk against a cyclic/over-long
+		 * chain that a metadata write error under a failing device may have
+		 * left inconsistent; without it an mkdir reading the parent's
+		 * default-ACL xattr chain can loop forever in an unkillable kernel
+		 * busy-loop (observed under generic/753).
 		 */
-		if (++visited > BRIEFS_XATTR_MAX_CHAIN) {
-			ret = -EIO;
-			brelse(bh);
-			bh = NULL;
-			goto out;
-		}
-
 		if (xattr_block_is_cont(bh->b_data)) {
 			struct buffer_head *next;
 
-			next = briefs_xattr_chain_next(sb, bh);
+			next = xattr_chain_next_checked(sb, bh, &visited);
 			if (IS_ERR(next)) {
 				ret = PTR_ERR(next);
 				bh = NULL;
@@ -465,7 +466,7 @@ ssize_t briefs_xattr_list(struct dentry *dentry, char *buffer, size_t size)
 			rest -= need;
 		}
 
-		bh = briefs_xattr_chain_next(sb, bh);
+		bh = xattr_chain_next_checked(sb, bh, &visited);
 		if (IS_ERR(bh)) {
 			ret = PTR_ERR(bh);
 			bh = NULL;
