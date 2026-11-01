@@ -1724,6 +1724,40 @@ static int briefs_zero_iblock_range(struct inode *inode,
 }
 
 /*
+ * briefs_punch_clip - clip @ext to [start_blk, end_blk) and trim the
+ * block-aligned interior.
+ *
+ * Returns false when @ext does not overlap the punch.  Otherwise *@free_start
+ * and *@free_end bound the fully-punched interior: partially-punched boundary
+ * blocks are left allocated (they are zeroed separately), so the range may be
+ * empty when only boundary bytes are touched.  Shared by the build pass and
+ * the free pass so both agree on what was removed.
+ */
+static bool briefs_punch_clip(const struct briefs_extent *ext, u64 start_blk,
+			      u64 end_blk, bool need_partial_start,
+			      bool need_partial_end, u64 *free_start,
+			      u64 *free_end)
+{
+	u64 ext_end = ext->offset + ext->len;
+
+	if (ext_end <= start_blk || ext->offset >= end_blk)
+		return false;
+
+	*free_start = max(ext->offset, start_blk);
+	*free_end = min(ext_end, end_blk);
+
+	if (need_partial_start && *free_start == start_blk &&
+	    *free_start < *free_end)
+		(*free_start)++;
+
+	if (need_partial_end && *free_end == end_blk &&
+	    *free_start < *free_end)
+		(*free_end)--;
+
+	return true;
+}
+
+/*
  * briefs_do_punch_hole - create a hole in a regular file.
  *
  * Caller must hold inode_lock.  The file size must not change.
@@ -1926,21 +1960,12 @@ static long briefs_do_punch_hole(struct file *file, loff_t offset, loff_t len)
 		u64 ext_end = ext.offset + ext.len;
 		u64 free_start, free_end;
 
-		if (ext_end <= start_blk || ext.offset >= end_blk) {
+		if (!briefs_punch_clip(&ext, start_blk, end_blk,
+				       need_partial_start, need_partial_end,
+				       &free_start, &free_end)) {
 			new_exts[new_count++] = ext;
 			continue;
 		}
-
-		free_start = max(ext.offset, start_blk);
-		free_end = min(ext_end, end_blk);
-
-		if (need_partial_start && free_start == start_blk &&
-		    free_start < free_end)
-			free_start++;
-
-		if (need_partial_end && free_end == end_blk &&
-		    free_start < free_end)
-			free_end--;
 
 		if (same_boundary_block) {
 			/*
@@ -2019,22 +2044,12 @@ static long briefs_do_punch_hole(struct file *file, loff_t offset, loff_t len)
 	u64 unwritten_freed = 0;
 	for (i = 0; i < old_count; i++) {
 		struct briefs_extent ext = old_exts[i];
-		u64 ext_end = ext.offset + ext.len;
 		u64 free_start, free_end;
 
-		if (ext_end <= start_blk || ext.offset >= end_blk)
+		if (!briefs_punch_clip(&ext, start_blk, end_blk,
+				       need_partial_start, need_partial_end,
+				       &free_start, &free_end))
 			continue;
-
-		free_start = max(ext.offset, start_blk);
-		free_end = min(ext_end, end_blk);
-
-		if (need_partial_start && free_start == start_blk &&
-		    free_start < free_end)
-			free_start++;
-
-		if (need_partial_end && free_end == end_blk &&
-		    free_start < free_end)
-			free_end--;
 
 		if (free_start < free_end) {
 			u64 free_phys = ext.phys + (free_start - ext.offset);
