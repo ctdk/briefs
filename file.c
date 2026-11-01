@@ -3355,11 +3355,25 @@ static int briefs_shift_extents(struct inode *inode, u64 S, u64 L, int dir,
 }
 
 /*
- * briefs_do_collapse_range - FALLOC_FL_COLLAPSE_RANGE.  Remove
- * [offset, offset+len) and shift the data after it down by len; i_size -= len.
- * The VFS guarantees offset/len are block-aligned and offset+len <= i_size.
+ * briefs_do_shift_range - FALLOC_FL_COLLAPSE_RANGE (@dir < 0) and
+ * FALLOC_FL_INSERT_RANGE (@dir > 0).
+ *
+ * Collapse removes [offset, offset+len) and shifts the data after it down by
+ * len (i_size -= len).  Insert opens a hole at offset and shifts the data
+ * at/after it up by len (i_size += len); the hole reads as zero and no blocks
+ * are allocated.
+ *
+ * Both require block-aligned offset/len, which the VFS does not enforce
+ * (fsstress sends unaligned requests): shifting by a sub-block count would
+ * corrupt the index.  Collapse must lie strictly inside EOF (offset+len <
+ * i_size; reaching EOF is a truncate) or `i_size -= len` underflows -- the
+ * huge size then trips pagecache_isize_extended's WARN_ON under a later
+ * buffered write (generic/070).  Insert must start inside the file
+ * (offset < i_size) or it would grow i_size over a range the shift never
+ * touched.
  */
-static long briefs_do_collapse_range(struct file *file, loff_t offset, loff_t len)
+static long briefs_do_shift_range(struct file *file, loff_t offset, loff_t len,
+				  int dir)
 {
 	struct inode *inode = file_inode(file);
 	struct briefs_inode_info *binfo = briefs_i(inode);
@@ -3370,24 +3384,16 @@ static long briefs_do_collapse_range(struct file *file, loff_t offset, loff_t le
 	u64 unwritten_freed = 0;
 	int ret;
 
-	/*
-	 * Collapse range requires block-aligned offset/len and a range that
-	 * lies strictly within EOF (offset+len < i_size); reaching or exceeding
-	 * EOF is -EINVAL (a tail removal is a truncate, not a collapse).  The
-	 * VFS fallocate path does not enforce either condition, so -- as
-	 * ext4_collapse_range does -- we must.  Without these checks a request
-	 * with len > i_size (or offset+len > i_size) underflows the
-	 * `inode->i_size -= len` below to a huge negative value; a later
-	 * buffered write then trips pagecache_isize_extended's WARN_ON, because
-	 * iomap's `pos + written > old_size` comparison is unsigned (the huge
-	 * i_size suppresses i_size_write) while its `old_size < pos` gate is
-	 * signed (negative < positive fires the call) -- generic/070.
-	 */
 	if (!IS_ALIGNED(offset | len, BRIEFS_BLOCK_SIZE)) {
 		ret = -EINVAL;
 		goto out;
 	}
-	if (offset + len >= i_size_read(inode)) {
+	if (dir < 0) {
+		if (offset + len >= i_size_read(inode)) {
+			ret = -EINVAL;
+			goto out;
+		}
+	} else if (offset >= i_size_read(inode)) {
 		ret = -EINVAL;
 		goto out;
 	}
@@ -3403,93 +3409,24 @@ static long briefs_do_collapse_range(struct file *file, loff_t offset, loff_t le
 		goto out;
 
 	down_write(&binfo->extent_lock);
-	ret = briefs_shift_extents(inode, S, L, -1, &unwritten_freed);
+	ret = briefs_shift_extents(inode, S, L, dir,
+				   dir < 0 ? &unwritten_freed : NULL);
 	if (ret) {
 		up_write(&binfo->extent_lock);
 		goto out;
 	}
-	briefs_release_unwritten_reserve(inode, unwritten_freed);
+	if (dir < 0)
+		briefs_release_unwritten_reserve(inode, unwritten_freed);
 	up_write(&binfo->extent_lock);
 
 	/* Pages at/after @offset now map to shifted/removed extents: drop them
 	 * so reads repopulate from the new mapping. */
 	truncate_inode_pages_range(inode->i_mapping, offset, (loff_t)-1);
 
-	inode->i_size -= len;
-	binfo->disk_inode.filesize = inode->i_size;
-	inode->i_blocks = briefs_compute_i_blocks_unlocked(sb, binfo);
-	now = current_time(inode);
-	inode->i_mtime_sec = now.tv_sec;
-	inode->i_mtime_nsec = now.tv_nsec;
-	inode->i_ctime_sec = now.tv_sec;
-	inode->i_ctime_nsec = now.tv_nsec;
-	briefs_sync_inode_times(inode, &binfo->disk_inode);
-	briefs_persist_and_journal_inode_warn(sb, inode, &binfo->disk_inode);
-	mark_inode_dirty(inode);
-
-out:
-	inode_unlock(inode);
-	if (ret == 0)
-		ret = briefs_inode_sync(inode);
-	return ret;
-}
-
-/*
- * briefs_do_insert_range - FALLOC_FL_INSERT_RANGE.  Open a hole of len at
- * offset, shifting the data at/after offset up by len; i_size += len.  The VFS
- * guarantees offset/len are block-aligned and offset < i_size.  The inserted
- * range is a plain hole (reads as zero); no blocks are allocated.
- */
-static long briefs_do_insert_range(struct file *file, loff_t offset, loff_t len)
-{
-	struct inode *inode = file_inode(file);
-	struct briefs_inode_info *binfo = briefs_i(inode);
-	struct super_block *sb = inode->i_sb;
-	struct timespec64 now;
-	u64 S = offset >> BRIEFS_BLOCK_SHIFT;
-	u64 L = len >> BRIEFS_BLOCK_SHIFT;
-	int ret;
-
-	/*
-	 * Insert range requires block-aligned offset/len and an offset that
-	 * lies within the file (offset < i_size); inserting at or beyond EOF is
-	 * -EINVAL.  The VFS does not enforce either, so -- as
-	 * ext4_insert_range does -- we must.  Without the alignment check a
-	 * non-block-aligned request (fsstress sends one half the time) would
-	 * shift extents by a sub-block count and corrupt the index; without
-	 * the offset check a request past EOF would grow i_size by len over a
-	 * region the shift never touched.
-	 */
-	if (!IS_ALIGNED(offset | len, BRIEFS_BLOCK_SIZE)) {
-		ret = -EINVAL;
-		goto out;
-	}
-	if (offset >= i_size_read(inode)) {
-		ret = -EINVAL;
-		goto out;
-	}
-
-	if (binfo->disk_inode.flags & InodeFlagInlineData) {
-		ret = -EOPNOTSUPP;
-		goto out;
-	}
-
-	ret = filemap_write_and_wait_range(inode->i_mapping, offset,
-					   inode->i_size - 1);
-	if (ret)
-		goto out;
-
-	down_write(&binfo->extent_lock);
-	ret = briefs_shift_extents(inode, S, L, 1, NULL);
-	if (ret) {
-		up_write(&binfo->extent_lock);
-		goto out;
-	}
-	up_write(&binfo->extent_lock);
-
-	truncate_inode_pages_range(inode->i_mapping, offset, (loff_t)-1);
-
-	inode->i_size += len;
+	if (dir < 0)
+		inode->i_size -= len;
+	else
+		inode->i_size += len;
 	binfo->disk_inode.filesize = inode->i_size;
 	inode->i_blocks = briefs_compute_i_blocks_unlocked(sb, binfo);
 	now = current_time(inode);
@@ -3694,15 +3631,11 @@ long briefs_fallocate(struct file *file, int mode, loff_t offset, loff_t len)
 		return ret;
 	}
 
-	if (mode & FALLOC_FL_COLLAPSE_RANGE) {
-		ret = briefs_do_collapse_range(file, offset, len);
-		return ret;
-	}
+	if (mode & FALLOC_FL_COLLAPSE_RANGE)
+		return briefs_do_shift_range(file, offset, len, -1);
 
-	if (mode & FALLOC_FL_INSERT_RANGE) {
-		ret = briefs_do_insert_range(file, offset, len);
-		return ret;
-	}
+	if (mode & FALLOC_FL_INSERT_RANGE)
+		return briefs_do_shift_range(file, offset, len, 1);
 
 	if (mode & FALLOC_FL_ZERO_RANGE) {
 		ret = briefs_do_zero_range(file, mode, offset, len);
