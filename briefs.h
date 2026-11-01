@@ -1575,6 +1575,22 @@ int briefs_inode_lookup_iblock(struct super_block *sb, struct briefs_inode_info 
 int briefs_next_extent(struct super_block *sb, struct briefs_inode_info *binfo,
 		       u64 iblock, struct briefs_extent *ext, bool trust_verified);
 
+/*
+ * Collect the inode's whole extent index, in offset order, into a freshly
+ * kvmalloc'd array (NULL iff *@n == 0).  Returns 0, -ENOMEM, or -EIO.
+ */
+int briefs_collect_all_extents(struct super_block *sb, struct briefs_inode *di,
+			       struct briefs_extent **exts, int *n);
+
+/*
+ * Rebuild the extent index from @exts[0..n-1] (sorted, non-overlapping).
+ * Frees the old tree NODE blocks; the referenced data blocks stay allocated.
+ * Caller holds extent_lock.
+ */
+int briefs_rebuild_extent_list(struct super_block *sb,
+			       struct briefs_inode_info *binfo,
+			       struct briefs_extent *exts, int n);
+
 /* Convert the unwritten blocks in [start_blk, end_blk) of the extent covering
  * @start_blk to written, splitting the extent so un-written wings stay unwritten
  * (read as zeros).  Caller holds binfo->extent_lock.  Returns 0 if an extent

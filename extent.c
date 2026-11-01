@@ -432,6 +432,120 @@ int briefs_convert_unwritten_range_iter(struct inode *inode, u64 start_blk,
 }
 
 /*
+ * Collect+rebuild helpers, shared by truncate and punch hole (the P2
+ * stand-ins for the P4 tree-range operations).
+ *
+ * briefs_collect_all_extents: walk the index in offset order (inline array or
+ * B+ tree leaves via next_leaf) into a freshly kvmalloc'd array. Returns 0
+ * with exts/n set (exts is NULL iff n == 0), or -ENOMEM/-EIO.
+ */
+struct briefs_fill_ctx {
+	struct briefs_extent *arr;
+	int n;
+	int cap;
+};
+
+static int briefs_fill_cb(const struct briefs_extent *ext, void *ctx)
+{
+	struct briefs_fill_ctx *c = ctx;
+
+	if (c->n == c->cap) {
+		int new_cap = c->cap ? c->cap * 2 : 16;
+		struct briefs_extent *grown =
+			kvmalloc_array(new_cap, sizeof(*grown), GFP_KERNEL);
+
+		if (!grown)
+			return -ENOMEM;
+		if (c->n)
+			memcpy(grown, c->arr, c->n * sizeof(*grown));
+		kvfree(c->arr);
+		c->arr = grown;
+		c->cap = new_cap;
+	}
+	c->arr[c->n++] = *ext;
+	return 0;
+}
+
+/*
+ * briefs_collect_all_extents - walk the index into a fresh array.
+ *
+ * The array is sized from num_extents_total (one walk instead of a count walk
+ * followed by a fill walk); the callback grows it if a corrupt tree yields
+ * more extents than the inode claims.  Returns 0 with exts/n set (exts is
+ * NULL iff n == 0), or -ENOMEM/-EIO.
+ */
+int briefs_collect_all_extents(struct super_block *sb,
+				      struct briefs_inode *di,
+				      struct briefs_extent **exts, int *n)
+{
+	struct briefs_fill_ctx ctx;
+	int ret;
+
+	*exts = NULL;
+	*n = 0;
+
+	if (di->num_extents_total > INT_MAX / 2)
+		return -ENOMEM;
+	ctx.cap = (int)di->num_extents_total;
+	ctx.arr = ctx.cap ?
+		kvmalloc_array(ctx.cap, sizeof(*ctx.arr), GFP_KERNEL) : NULL;
+	if (ctx.cap && !ctx.arr)
+		return -ENOMEM;
+	ctx.n = 0;
+
+	ret = briefs_btree_for_each_extent(sb, di, briefs_fill_cb, &ctx);
+	if (ret) {
+		kvfree(ctx.arr);
+		return ret;
+	}
+	if (ctx.n == 0) {
+		kvfree(ctx.arr);
+		return 0;
+	}
+	*exts = ctx.arr;
+	*n = ctx.n;
+	return 0;
+}
+
+/*
+ * briefs_rebuild_extent_list - rebuild an inode's extent index from @exts[0..n-1]
+ * (which MUST be sorted by offset and non-overlapping). Caller holds
+ * extent_lock. Frees the old tree NODE blocks (the data blocks referenced by
+ * kept extents are left allocated and re-inserted; the caller frees removed
+ * data separately), resets the inode to empty inline-only, then re-inserts each
+ * kept extent via the tree/inline mutator (which restores InodeFlagIndexed on
+ * spill and raises cached_max_end). Returns 0 or -errno.
+ */
+int briefs_rebuild_extent_list(struct super_block *sb,
+				       struct briefs_inode_info *binfo,
+				       struct briefs_extent *exts, int n)
+{
+	struct briefs_inode *di = &binfo->disk_inode;
+	int i, ret;
+
+	/* Free old tree nodes (no-op for inline-only). Data blocks survive. */
+	briefs_btree_free_nodes_only(sb, di);
+
+	/* Reset to empty inline-only. */
+	briefs_extent_write_begin(binfo);
+	di->flags &= ~InodeFlagIndexed;
+	di->extent_inline_base = 0;
+	di->num_extents_inline = 0;
+	di->num_extents_total = 0;
+	memset(di->inline_extents, 0, sizeof(di->inline_extents));
+	binfo->cached_max_end = 0;
+	briefs_extent_write_end(binfo);
+
+	/* Re-insert kept extents in offset order. */
+	for (i = 0; i < n; i++) {
+		ret = briefs_btree_insert_locked(sb, di, &exts[i]);
+		if (ret)
+			return ret;
+	}
+	return 0;
+}
+
+/*
  * briefs_append_extent - insert an extent into the index and journal it.  This
  * is the entry point for callers that are not already holding the extent lock.
  * Returns 0 or -errno; on success logs a full inode snapshot so replay
