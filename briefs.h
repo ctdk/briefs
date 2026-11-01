@@ -2076,6 +2076,24 @@ static inline void briefs_sync_inode_times(struct inode *inode,
 	di->ctime_nsec = inode->i_ctime_nsec;
 }
 
+/*
+ * briefs_touch_inode - advance ctime (and optionally mtime) through the VFS
+ * setters, then mirror the result into the on-disk inode.
+ *
+ * Used by metadata-only updates (punch, truncate, fallocate, rename, xattr)
+ * so the journaled snapshot and the persisted inode carry the new times.
+ */
+static inline void briefs_touch_inode(struct inode *inode,
+				     struct briefs_inode *di, bool set_mtime)
+{
+	struct timespec64 now = current_time(inode);
+
+	if (set_mtime)
+		inode_set_mtime_to_ts(inode, now);
+	inode_set_ctime_to_ts(inode, now);
+	briefs_sync_inode_times(inode, di);
+}
+
 /* Mirror VFS timestamps into a brand new disk inode. This sets
  * creation_time_sec and creation_time_nsec, unlike briefs_sync_inode_times. */
 static inline void briefs_set_new_inode_times(struct inode *inode,

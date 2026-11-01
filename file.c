@@ -913,15 +913,7 @@ ssize_t briefs_write_iter(struct kiocb *iocb, struct iov_iter *from)
 			 * file_update_time() would otherwise set i_mtime/i_ctime.  Set
 			 * them here so a following write_inode persists the change via
 			 * briefs_sync_inode_times() (generic/003 mtime/ctime checks). */
-			{
-				struct timespec64 now;
-
-				now = current_time(inode);
-				inode->i_mtime_sec = now.tv_sec;
-				inode->i_mtime_nsec = now.tv_nsec;
-				inode->i_ctime_sec = now.tv_sec;
-				inode->i_ctime_nsec = now.tv_nsec;
-			}
+			briefs_touch_inode(inode, &binfo->disk_inode, true);
 			mark_inode_dirty(inode);
 
 			iocb->ki_pos += count;
@@ -1212,12 +1204,7 @@ int briefs_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
 	 * &binfo->disk_inode, so they all pick up the new times.  This is the
 	 * generic/313 "update timestamps on truncate" expectation (cf. btrfs
 	 * 3972f26). */
-	{
-		struct timespec64 now = current_time(inode);
-		inode_set_mtime_to_ts(inode, now);
-		inode_set_ctime_to_ts(inode, now);
-		briefs_sync_inode_times(inode, &binfo->disk_inode);
-	}
+	briefs_touch_inode(inode, &binfo->disk_inode, true);
 
 	if (new_size < old_size)
 		briefs_stat_inc(bsi, truncate_calls);
@@ -1800,7 +1787,6 @@ static long briefs_do_punch_hole(struct file *file, loff_t offset, loff_t len)
 	struct inode *inode = file_inode(file);
 	struct briefs_sb_info *bsi = inode->i_sb->s_fs_info;
 	struct briefs_inode_info *binfo = briefs_i(inode);
-	struct timespec64 now;
 	loff_t end = offset + len;
 	u64 start_blk = offset >> BRIEFS_BLOCK_SHIFT;
 	u64 end_blk = (end + BRIEFS_BLOCK_SIZE - 1) >> BRIEFS_BLOCK_SHIFT;
@@ -1845,12 +1831,7 @@ static long briefs_do_punch_hole(struct file *file, loff_t offset, loff_t len)
 		}
 
 		if (changed) {
-			now = current_time(inode);
-			inode->i_mtime_sec = now.tv_sec;
-			inode->i_mtime_nsec = now.tv_nsec;
-			inode->i_ctime_sec = now.tv_sec;
-			inode->i_ctime_nsec = now.tv_nsec;
-			briefs_sync_inode_times(inode, &binfo->disk_inode);
+			briefs_touch_inode(inode, &binfo->disk_inode, true);
 			briefs_persist_and_journal_inode_warn(inode->i_sb, inode,
 					&binfo->disk_inode);
 		}
@@ -2117,14 +2098,8 @@ static long briefs_do_punch_hole(struct file *file, loff_t offset, loff_t len)
 	 * ctime was bumped, never mtime (generic/059 "mtime did not increase").
 	 * Hole punching changes both mtime and ctime.
 	 */
-	if (changed) {
-		now = current_time(inode);
-		inode->i_mtime_sec = now.tv_sec;
-		inode->i_mtime_nsec = now.tv_nsec;
-		inode->i_ctime_sec = now.tv_sec;
-		inode->i_ctime_nsec = now.tv_nsec;
-		briefs_sync_inode_times(inode, &binfo->disk_inode);
-	}
+	if (changed)
+		briefs_touch_inode(inode, &binfo->disk_inode, true);
 
 	briefs_persist_and_journal_inode_warn(inode->i_sb, inode,
 			&binfo->disk_inode);
@@ -3018,7 +2993,6 @@ static long briefs_do_zero_range(struct file *file, int mode, loff_t offset,
 	struct briefs_inode_info *binfo = briefs_i(inode);
 	struct super_block *sb = inode->i_sb;
 	struct briefs_sb_info *bsi = sb->s_fs_info;
-	struct timespec64 now;
 	loff_t end = offset + len;
 	loff_t z_end;
 	loff_t old_size;
@@ -3035,14 +3009,7 @@ static long briefs_do_zero_range(struct file *file, int mode, loff_t offset,
 				briefs_extent_write_end(binfo);
 				grew_size = true;
 			}
-			now = current_time(inode);
-			inode->i_ctime_sec = now.tv_sec;
-			inode->i_ctime_nsec = now.tv_nsec;
-			if (grew_size) {
-				inode->i_mtime_sec = now.tv_sec;
-				inode->i_mtime_nsec = now.tv_nsec;
-			}
-			briefs_sync_inode_times(inode, &binfo->disk_inode);
+			briefs_touch_inode(inode, &binfo->disk_inode, grew_size);
 			briefs_persist_and_journal_inode_warn(sb, inode,
 					&binfo->disk_inode);
 			mark_inode_dirty(inode);
@@ -3237,14 +3204,7 @@ converted:
 	}
 
 	inode->i_blocks = briefs_compute_i_blocks_unlocked(sb, binfo);
-	now = current_time(inode);
-	inode->i_ctime_sec = now.tv_sec;
-	inode->i_ctime_nsec = now.tv_nsec;
-	if (grew_size) {
-		inode->i_mtime_sec = now.tv_sec;
-		inode->i_mtime_nsec = now.tv_nsec;
-	}
-	briefs_sync_inode_times(inode, &binfo->disk_inode);
+	briefs_touch_inode(inode, &binfo->disk_inode, grew_size);
 	briefs_persist_and_journal_inode_warn(sb, inode, &binfo->disk_inode);
 	mark_inode_dirty(inode);
 
@@ -3399,7 +3359,6 @@ static long briefs_do_shift_range(struct file *file, loff_t offset, loff_t len,
 	struct inode *inode = file_inode(file);
 	struct briefs_inode_info *binfo = briefs_i(inode);
 	struct super_block *sb = inode->i_sb;
-	struct timespec64 now;
 	u64 S = offset >> BRIEFS_BLOCK_SHIFT;
 	u64 L = len >> BRIEFS_BLOCK_SHIFT;
 	u64 unwritten_freed = 0;
@@ -3450,12 +3409,7 @@ static long briefs_do_shift_range(struct file *file, loff_t offset, loff_t len,
 		inode->i_size += len;
 	binfo->disk_inode.filesize = inode->i_size;
 	inode->i_blocks = briefs_compute_i_blocks_unlocked(sb, binfo);
-	now = current_time(inode);
-	inode->i_mtime_sec = now.tv_sec;
-	inode->i_mtime_nsec = now.tv_nsec;
-	inode->i_ctime_sec = now.tv_sec;
-	inode->i_ctime_nsec = now.tv_nsec;
-	briefs_sync_inode_times(inode, &binfo->disk_inode);
+	briefs_touch_inode(inode, &binfo->disk_inode, true);
 	briefs_persist_and_journal_inode_warn(sb, inode, &binfo->disk_inode);
 	mark_inode_dirty(inode);
 
@@ -3545,7 +3499,6 @@ long briefs_fallocate(struct file *file, int mode, loff_t offset, loff_t len)
 	struct inode *inode = file_inode(file);
 	struct briefs_sb_info *bsi = inode->i_sb->s_fs_info;
 	struct briefs_inode_info *binfo = briefs_i(inode);
-	struct timespec64 now;
 	loff_t end;
 	u64 start_blk, end_blk, blk;
 	u64 run_len, rel_run, phys_run;
@@ -3893,14 +3846,7 @@ falloc_loop_done:
 
 out_update:
 	if (changed) {
-		now = current_time(inode);
-		inode->i_ctime_sec = now.tv_sec;
-		inode->i_ctime_nsec = now.tv_nsec;
-		if (grew_size) {
-			inode->i_mtime_sec = now.tv_sec;
-			inode->i_mtime_nsec = now.tv_nsec;
-		}
-		briefs_sync_inode_times(inode, &binfo->disk_inode);
+		briefs_touch_inode(inode, &binfo->disk_inode, grew_size);
 		mark_inode_dirty(inode);
 	}
 

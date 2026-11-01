@@ -1052,7 +1052,7 @@ int briefs_xattr_set(struct inode *inode, const char *name,
 
 	if (n == 0) {
 		/* Last entry removed: free the chain. */
-		inode_set_ctime_to_ts(inode, current_time(inode));
+		briefs_touch_inode(inode, &briefs_i(inode)->disk_inode, false);
 		briefs_xattr_free_block_locked(inode);
 		dirtied = true;
 		goto out;
@@ -1179,8 +1179,7 @@ int briefs_xattr_set(struct inode *inode, const char *name,
 	binfo->disk_inode.xattr_offset = abs_blocks[0];
 	binfo->disk_inode.xattr_size =
 		le32_to_cpu(((struct briefs_xattr_header *)bhs[0]->b_data)->used_size);
-	inode_set_ctime_to_ts(inode, current_time(inode));
-	briefs_sync_inode_times(inode, &binfo->disk_inode);
+	briefs_touch_inode(inode, &binfo->disk_inode, false);
 	briefs_persist_disk_inode(sb, inode->i_ino, &binfo->disk_inode, false);
 	if (bsi->journal && !bsi->journal->in_replay)
 		briefs_journal_current_inode(bsi->journal, inode);

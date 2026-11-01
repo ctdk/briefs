@@ -624,8 +624,7 @@ int briefs_link(struct dentry *old_dentry, struct inode *dir,
 	 */
 	{
 		struct briefs_inode_info *binfo = briefs_i(inode);
-		inode_set_ctime_to_ts(inode, current_time(inode));
-		briefs_sync_inode_times(inode, &binfo->disk_inode);
+		briefs_touch_inode(inode, &binfo->disk_inode, false);
 		mark_inode_dirty(inode);
 	}
 
@@ -1181,12 +1180,9 @@ static void briefs_rename_restore_parent(struct inode *old_dir,
 static int briefs_rename_touch_moved(struct inode *inode)
 {
 	struct briefs_inode_info *binfo = briefs_i(inode);
-	struct timespec64 now = current_time(inode);
 	int ret;
 
-	inode->i_ctime_sec = now.tv_sec;
-	inode->i_ctime_nsec = now.tv_nsec;
-	briefs_sync_inode_times(inode, &binfo->disk_inode);
+	briefs_touch_inode(inode, &binfo->disk_inode, false);
 	ret = briefs_persist_and_journal_inode(inode->i_sb, inode,
 					       &binfo->disk_inode, false);
 	if (ret)
