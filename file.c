@@ -1091,6 +1091,164 @@ static void briefs_inline_set_size(struct briefs_inode_info *binfo,
 	inode->i_blocks = 0;
 }
 
+/*
+ * briefs_setattr_copy_tail - apply a non-size setattr and make it durable.
+ *
+ * Copies the VFS attributes, recomputes an access ACL's mask on a mode change,
+ * mirrors the VFS-derived fields and timestamps into the in-memory disk inode
+ * (so a later journal snapshot cannot resurrect stale values), and writes the
+ * inode back.
+ */
+static int briefs_setattr_copy_tail(struct mnt_idmap *idmap,
+				    struct dentry *dentry,
+				    struct inode *inode,
+				    struct briefs_inode_info *binfo,
+				    struct iattr *attr)
+{
+	int ret;
+
+	setattr_copy(idmap, inode, attr);
+	if (attr->ia_valid & ATTR_MODE) {
+		ret = posix_acl_chmod(idmap, dentry, inode->i_mode);
+		if (ret)
+			return ret;
+	}
+	briefs_sync_inode_fields(inode, &binfo->disk_inode);
+	briefs_sync_inode_times(inode, &binfo->disk_inode);
+	mark_inode_dirty(inode);
+	return briefs_inode_sync(inode);
+}
+
+/*
+ * briefs_truncate_inline - grow or shrink an inline-data inode in place.
+ *
+ * With @grow and a size beyond the inline region, promotes to an
+ * extent-backed file; otherwise resizes the inline bytes.  Persists and
+ * journals the inode.  Caller holds extent_lock and still releases it.
+ */
+static int briefs_truncate_inline(struct inode *inode,
+				  struct briefs_inode_info *binfo,
+				  loff_t new_size, bool grow)
+{
+	struct super_block *sb = inode->i_sb;
+	int ret;
+
+	if (grow && new_size > BRIEFS_INODE_INLINE_DATA_SIZE) {
+		ret = briefs_promote_inline_data(inode);
+		if (ret)
+			return ret;
+		binfo->disk_inode.filesize = new_size;
+		inode->i_size = new_size;
+		inode->i_blocks = (BRIEFS_BLOCK_SIZE / 512);
+	} else {
+		briefs_extent_write_begin(binfo);
+		briefs_inline_set_size(binfo, new_size, true);
+		briefs_extent_write_end(binfo);
+	}
+	briefs_persist_and_journal_inode_warn(sb, inode, &binfo->disk_inode);
+	return 0;
+}
+
+/*
+ * briefs_truncate_extents - drop every extent at/after @trunc_block.
+ *
+ * Tree-backed inodes use a range delete; inline-only inodes collect, clip,
+ * free and rebuild.  Caller holds extent_lock.
+ */
+static int briefs_truncate_extents(struct inode *inode,
+				   struct briefs_inode_info *binfo,
+				   u64 trunc_block)
+{
+	struct briefs_sb_info *bsi = inode->i_sb->s_fs_info;
+	int ret;
+
+	if (binfo->disk_inode.num_extents_total == 0)
+		return 0;
+
+	if (binfo->disk_inode.flags & InodeFlagIndexed) {
+		bool trunc_modified;
+		u64 trunc_freed;
+
+		return briefs_btree_delete_range(inode->i_sb, &binfo->disk_inode,
+						 trunc_block, U64_MAX,
+						 &trunc_modified, &trunc_freed);
+	}
+
+	{
+		struct briefs_extent *old, *kept;
+		int n_ext, n_kept = 0, j;
+		u64 unwritten_freed = 0;
+
+		ret = briefs_collect_all_extents(inode->i_sb, &binfo->disk_inode,
+						 &old, &n_ext);
+		if (ret)
+			return ret;
+
+		kept = kvmalloc_array(n_ext ? n_ext : 1, sizeof(*kept),
+				      GFP_KERNEL);
+		if (!kept) {
+			kvfree(old);
+			return -ENOMEM;
+		}
+
+		for (j = 0; j < n_ext; j++) {
+			struct briefs_extent *e = &old[j];
+			u64 ext_start = e->offset;
+			u64 ext_end = e->offset + e->len;
+
+			if (ext_end <= trunc_block) {
+				/* Entirely before truncation - keep whole. */
+				kept[n_kept++] = *e;
+			} else if (ext_start < trunc_block) {
+				/* Straddler - keep the head, free the tail. */
+				u64 keep_len = trunc_block - ext_start;
+				u64 free_phys = e->phys + keep_len;
+				u64 free_len = e->len - keep_len;
+
+				if (e->flags & BRIEFS_EXT_UNWRITTEN)
+					unwritten_freed += free_len;
+				briefs_journal_extent_free(bsi->journal,
+							   inode->i_ino,
+							   e->offset + keep_len,
+							   free_phys, free_len);
+				briefs_free_blocks_range(bsi, free_phys, free_len);
+
+				kept[n_kept].offset = e->offset;
+				kept[n_kept].phys = e->phys;
+				kept[n_kept].len = keep_len;
+				kept[n_kept].flags = e->flags;
+				n_kept++;
+			} else {
+				/* Entirely at/after truncation - drop, free data. */
+				if (e->flags & BRIEFS_EXT_UNWRITTEN)
+					unwritten_freed += e->len;
+				briefs_journal_extent_free(bsi->journal,
+							   inode->i_ino,
+							   e->offset, e->phys,
+							   e->len);
+				briefs_free_blocks_range(bsi, e->phys, e->len);
+			}
+		}
+
+		/*
+		 * Release the metadata reservation held for the unwritten blocks
+		 * just freed.  No-op when none of the truncated extents were
+		 * unwritten.
+		 */
+		briefs_release_unwritten_reserve(inode, unwritten_freed);
+
+		/*
+		 * Rebuild the index from the kept extents. Frees old tree nodes
+		 * (none for inline-only), resets the inode, re-inserts kept
+		 * (raising cached_max_end).
+		 */
+		ret = briefs_rebuild_extent_list(inode->i_sb, binfo, kept, n_kept);
+		kvfree(kept);
+		kvfree(old);
+	}
+	return ret;
+}
+
 /* briefs_setattr - set file attributes (truncate support).
  * Frees data blocks on truncation, updates the inode on disk.
  */
@@ -1308,29 +1466,13 @@ int briefs_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
 	 * Growing an inline-data inode: zero-fill the gap and, if the new
 	 * size exceeds the inline region, promote to an extent-backed file.
 	 */
-	if (new_size > old_size && (binfo->disk_inode.flags & InodeFlagInlineData)) {
-		if (new_size <= BRIEFS_INODE_INLINE_DATA_SIZE) {
-			briefs_extent_write_begin(binfo);
-			briefs_inline_set_size(binfo, new_size, true);
-			briefs_extent_write_end(binfo);
-
-			briefs_persist_and_journal_inode_warn(inode->i_sb, inode,
-					&binfo->disk_inode);
-		} else {
-			ret = briefs_promote_inline_data(inode);
-			if (ret)
-				goto out_unlock;
-
-			/* Promotion allocated one block; set the new size. */
-			binfo->disk_inode.filesize = new_size;
-			inode->i_size = new_size;
-			inode->i_blocks = (BRIEFS_BLOCK_SIZE / 512);
-			briefs_persist_and_journal_inode_warn(inode->i_sb, inode,
-					&binfo->disk_inode);
-		}
+	if (new_size > old_size &&
+	    (binfo->disk_inode.flags & InodeFlagInlineData)) {
+		ret = briefs_truncate_inline(inode, binfo, new_size, true);
+		if (ret)
+			goto out_unlock;
 		up_write(&binfo->extent_lock);
-		ret = briefs_inode_sync(inode);
-		return ret;
+		return briefs_inode_sync(inode);
 	}
 
 	/* Extending an extent-backed file: the new range [old_size, new_size) is
@@ -1365,122 +1507,19 @@ int briefs_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
 
 	/* Inline-data truncate is handled separately. */
 	if (binfo->disk_inode.flags & InodeFlagInlineData) {
-		briefs_extent_write_begin(binfo);
-		briefs_inline_set_size(binfo, new_size, true);
-		briefs_extent_write_end(binfo);
-
-		briefs_persist_and_journal_inode_warn(inode->i_sb, inode,
-				&binfo->disk_inode);
+		ret = briefs_truncate_inline(inode, binfo, new_size, false);
+		if (ret)
+			goto out_unlock;
 		up_write(&binfo->extent_lock);
-		ret = briefs_inode_sync(inode);
-		return ret;
+		return briefs_inode_sync(inode);
 	}
 
 	trunc_block = (new_size + BRIEFS_BLOCK_SIZE - 1) / BRIEFS_BLOCK_SIZE;
 
-	/* Nothing to do if the inode has no extents (just update size below). */
-	if (binfo->disk_inode.num_extents_total != 0) {
-		/*
-		 * Tree-backed inodes: truncate is a range delete of [trunc_block,
-		 * +inf). briefs_btree_delete_range frees the data blocks beyond
-		 * trunc_block, shortens the straddler in place, drops emptied
-		 * leaves, and recomputes cached_max_end — no collect+rebuild, no
-		 * full tree teardown. If every extent is removed (truncate to 0)
-		 * it clears InodeFlagIndexed / extent_inline_base / counts itself.
-		 */
-		if (binfo->disk_inode.flags & InodeFlagIndexed) {
-			bool trunc_modified;
-			u64 trunc_freed;
-
-			ret = briefs_btree_delete_range(inode->i_sb,
-							&binfo->disk_inode,
-							trunc_block, U64_MAX,
-							&trunc_modified,
-							&trunc_freed);
-			if (ret)
-				goto out_unlock;
-		} else {
-			/*
-			 * Inline-only truncate: walk extents in offset order, build
-			 * the kept list (extents entirely before trunc_block kept
-			 * whole; the straddler shortened; extents at/after
-			 * trunc_block dropped), free the data blocks beyond
-			 * trunc_block, then rebuild the inline index from the kept
-			 * extents.
-			 */
-			struct briefs_extent *old, *kept;
-			int n_ext, n_kept = 0, j;
-			u64 unwritten_freed = 0;
-
-			ret = briefs_collect_all_extents(inode->i_sb,
-							 &binfo->disk_inode,
-							 &old, &n_ext);
-			if (ret)
-				goto out_unlock;
-
-			kept = kvmalloc_array(n_ext ? n_ext : 1, sizeof(*kept),
-					      GFP_KERNEL);
-			if (!kept) {
-				kvfree(old);
-				ret = -ENOMEM;
-				goto out_unlock;
-			}
-
-			for (j = 0; j < n_ext; j++) {
-				struct briefs_extent *e = &old[j];
-				u64 ext_start = e->offset;
-				u64 ext_end = e->offset + e->len;
-
-				if (ext_end <= trunc_block) {
-					/* Entirely before truncation - keep whole. */
-					kept[n_kept++] = *e;
-				} else if (ext_start < trunc_block) {
-					/* Straddler - keep the head, free the tail. */
-					u64 keep_len = trunc_block - ext_start;
-					u64 free_phys = e->phys + keep_len;
-					u64 free_len = e->len - keep_len;
-
-					if (e->flags & BRIEFS_EXT_UNWRITTEN)
-						unwritten_freed += free_len;
-					briefs_journal_extent_free(bsi->journal,
-								   inode->i_ino,
-								   e->offset + keep_len,
-								   free_phys, free_len);
-					briefs_free_blocks_range(bsi, free_phys, free_len);
-
-					kept[n_kept].offset = e->offset;
-					kept[n_kept].phys = e->phys;
-					kept[n_kept].len = keep_len;
-					kept[n_kept].flags = e->flags;
-					n_kept++;
-				} else {
-					/* Entirely at/after truncation - drop, free data. */
-					if (e->flags & BRIEFS_EXT_UNWRITTEN)
-						unwritten_freed += e->len;
-					briefs_journal_extent_free(bsi->journal,
-								   inode->i_ino,
-								   e->offset, e->phys,
-								   e->len);
-					briefs_free_blocks_range(bsi, e->phys, e->len);
-				}
-			}
-
-			/* Release the metadata reservation held for the unwritten
-			 * blocks just freed.  No-op when none of the truncated
-			 * extents were unwritten. */
-			briefs_release_unwritten_reserve(inode, unwritten_freed);
-
-			/* Rebuild the index from the kept extents. Frees old tree
-			 * nodes (none for inline-only), resets the inode, re-inserts
-			 * kept (raising cached_max_end). */
-			ret = briefs_rebuild_extent_list(inode->i_sb, binfo,
-							 kept, n_kept);
-			kvfree(kept);
-			kvfree(old);
-			if (ret)
-				goto out_unlock;
-		}
-	}
+	/* Tree-backed: range delete; inline-only: collect/clip/free/rebuild. */
+	ret = briefs_truncate_extents(inode, binfo, trunc_block);
+	if (ret)
+		goto out_unlock;
 
 	/* Update inode metadata */
 	inode->i_size = new_size;
@@ -1512,21 +1551,7 @@ out_copy:
 	 * uid/gid reverted to 0 after crash+replay because a later child create
 	 * re-journaled the parent from the stale in-memory disk inode).
 	 */
-	setattr_copy(idmap, inode, attr);
-	/* A chmod updates the mode; if the inode has an access ACL, its mask
-	 * entry must be recomputed to match the new group class.  No-op when
-	 * there is no ACL.  posix_acl_chmod -> .set_acl (briefs_set_acl)
-	 * persists the updated ACL xattr and inode.  Mirrors ext2_setattr. */
-	if (attr->ia_valid & ATTR_MODE) {
-		ret = posix_acl_chmod(idmap, dentry, inode->i_mode);
-		if (ret)
-			return ret;
-	}
-	briefs_sync_inode_fields(inode, &binfo->disk_inode);
-	briefs_sync_inode_times(inode, &binfo->disk_inode);
-	mark_inode_dirty(inode);
-	ret = briefs_inode_sync(inode);
-	return ret;
+	return briefs_setattr_copy_tail(idmap, dentry, inode, binfo, attr);
 }
 /* briefs_getattr - get file attributes */
 int briefs_getattr(struct mnt_idmap *idmap, const struct path *path,
