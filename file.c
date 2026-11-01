@@ -1678,6 +1678,52 @@ out_page:
 }
 
 /*
+ * briefs_zero_abs_unlocked - zero a sub-range of an absolute data block,
+ * dropping extent_lock around the synchronous I/O.
+ *
+ * Caller holds extent_lock on entry and on return.  Punch must not hold it
+ * across submit_bio_wait, or a concurrent punch waits on the lock while this
+ * I/O blocks.
+ */
+static int briefs_zero_abs_unlocked(struct inode *inode,
+				    struct briefs_inode_info *binfo,
+				    u64 abs_block, u32 offset, u32 len)
+{
+	int ret;
+
+	up_write(&binfo->extent_lock);
+	ret = briefs_zero_block_range(inode->i_sb, abs_block, offset, len);
+	down_write(&binfo->extent_lock);
+	return ret;
+}
+
+/*
+ * briefs_zero_iblock_range - zero a sub-range of logical block @iblock.
+ *
+ * Looks the block up in the extent index (caller holds extent_lock) and
+ * returns 0 whether it was mapped and zeroed or was already a hole; other
+ * errors propagate.  The synchronous zero runs with extent_lock dropped.
+ */
+static int briefs_zero_iblock_range(struct inode *inode,
+				    struct briefs_inode_info *binfo,
+				    u64 iblock, u32 offset, u32 len)
+{
+	struct briefs_extent pext;
+	int ret;
+
+	ret = briefs_inode_lookup_iblock(inode->i_sb, binfo, iblock, &pext,
+					 true);
+	if (ret == -ENOENT)
+		return 0;	/* hole: nothing to zero */
+	if (ret)
+		return ret;
+
+	return briefs_zero_abs_unlocked(inode, binfo,
+					pext.phys + (iblock - pext.offset),
+					offset, len);
+}
+
+/*
  * briefs_do_punch_hole - create a hole in a regular file.
  *
  * Caller must hold inode_lock.  The file size must not change.
@@ -1816,84 +1862,29 @@ static long briefs_do_punch_hole(struct file *file, loff_t offset, loff_t len)
 			 * blocks. Release the lock, do the I/O, then re-acquire and verify.
 			 */
 			if (same_boundary_block) {
-				struct briefs_extent pext;
-				u64 ab;
-
-				ret = briefs_inode_lookup_iblock(inode->i_sb, binfo,
-								 start_blk, &pext,
-								 true);
-				if (ret == 0) {
-					ab = pext.phys + (start_blk - pext.offset);
-				} else if (ret == -ENOENT) {
-					ab = 0;
-					ret = 0;  /* Hole is not an error - just nothing to zero */
-				} else {
+				ret = briefs_zero_iblock_range(inode, binfo,
+							       start_blk,
+							       partial_start_off,
+							       partial_end_off);
+				if (ret)
 					goto out_unlock;
-				}
-
-				if (ab != 0) {
-					up_write(&binfo->extent_lock);
-					ret = briefs_zero_block_range(inode->i_sb, ab,
-								      partial_start_off,
-								      partial_end_off);
-					down_write(&binfo->extent_lock);
-					if (ret)
-						goto out_unlock;
-				}
 				changed = true;
 			} else {
 			if (need_partial_start) {
-				struct briefs_extent pext;
-				u64 ab;
-
-				ret = briefs_inode_lookup_iblock(inode->i_sb, binfo,
-								 start_blk, &pext,
-								 true);
-				if (ret == 0) {
-					ab = pext.phys + (start_blk - pext.offset);
-				} else if (ret == -ENOENT) {
-					ab = 0;
-					ret = 0;  /* Hole is not an error - just nothing to zero */
-				} else {
+				ret = briefs_zero_iblock_range(inode, binfo,
+							       start_blk,
+							       partial_start_off,
+							       BRIEFS_BLOCK_SIZE);
+				if (ret)
 					goto out_unlock;
-				}
-
-				if (ab != 0) {
-					up_write(&binfo->extent_lock);
-					ret = briefs_zero_block_range(inode->i_sb, ab,
-								      partial_start_off,
-								      BRIEFS_BLOCK_SIZE);
-					down_write(&binfo->extent_lock);
-					if (ret)
-						goto out_unlock;
-				}
 				changed = true;
 			}
 			if (need_partial_end) {
-				struct briefs_extent pext;
-				u64 pblk = end_blk - 1;
-				u64 ab;
-
-				ret = briefs_inode_lookup_iblock(inode->i_sb, binfo,
-								 pblk, &pext,
-								 true);
-				if (ret == 0) {
-					ab = pext.phys + (pblk - pext.offset);
-				} else if (ret == -ENOENT) {
-					ab = 0;
-					ret = 0;  /* Hole is not an error */
-				} else {
+				ret = briefs_zero_iblock_range(inode, binfo,
+							       end_blk - 1, 0,
+							       partial_end_off);
+				if (ret)
 					goto out_unlock;
-				}
-
-				if (ab != 0) {
-					up_write(&binfo->extent_lock);
-					ret = briefs_zero_block_range(inode->i_sb, ab,
-								      0, partial_end_off);
-					down_write(&binfo->extent_lock);
-					if (ret)
-						goto out_unlock;
-				}
 				changed = true;
 			}
 			}
@@ -1960,13 +1951,10 @@ static long briefs_do_punch_hole(struct file *file, loff_t offset, loff_t len)
 			 * CRITICAL: Release extent_lock around synchronous I/O.
 			 */
 			if (start_blk >= ext.offset && start_blk < ext_end) {
-				u64 abs_block = ext.phys + (start_blk - ext.offset);
-
-				up_write(&binfo->extent_lock);
-				ret = briefs_zero_block_range(inode->i_sb, abs_block,
-							      partial_start_off,
-							      partial_end_off);
-				down_write(&binfo->extent_lock);
+				ret = briefs_zero_abs_unlocked(inode, binfo,
+						ext.phys + (start_blk - ext.offset),
+						partial_start_off,
+						partial_end_off);
 				if (ret)
 					goto out_unlock;
 				changed = true;
@@ -1974,13 +1962,9 @@ static long briefs_do_punch_hole(struct file *file, loff_t offset, loff_t len)
 		} else {
 		if (need_partial_start && start_blk >= ext.offset &&
 		    start_blk < ext_end) {
-			u64 abs_block = ext.phys + (start_blk - ext.offset);
-
-			up_write(&binfo->extent_lock);
-			ret = briefs_zero_block_range(inode->i_sb, abs_block,
-						      partial_start_off,
-						      BRIEFS_BLOCK_SIZE);
-			down_write(&binfo->extent_lock);
+			ret = briefs_zero_abs_unlocked(inode, binfo,
+					ext.phys + (start_blk - ext.offset),
+					partial_start_off, BRIEFS_BLOCK_SIZE);
 			if (ret)
 				goto out_unlock;
 			changed = true;
@@ -1988,13 +1972,9 @@ static long briefs_do_punch_hole(struct file *file, loff_t offset, loff_t len)
 
 		if (need_partial_end && (end_blk - 1) >= ext.offset &&
 		    (end_blk - 1) < ext_end) {
-			u64 abs_block = ext.phys + ((end_blk - 1) - ext.offset);
-
-			up_write(&binfo->extent_lock);
-			ret = briefs_zero_block_range(inode->i_sb, abs_block,
-						      0,
-						      partial_end_off);
-			down_write(&binfo->extent_lock);
+			ret = briefs_zero_abs_unlocked(inode, binfo,
+					ext.phys + ((end_blk - 1) - ext.offset),
+					0, partial_end_off);
 			if (ret)
 				goto out_unlock;
 			changed = true;
