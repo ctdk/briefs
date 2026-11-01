@@ -956,43 +956,57 @@ ssize_t briefs_write_iter(struct kiocb *iocb, struct iov_iter *from)
  * B+ tree leaves via next_leaf) into a freshly kvmalloc'd array. Returns 0
  * with exts/n set (exts is NULL iff n == 0), or -ENOMEM/-EIO.
  */
-static int briefs_count_cb(const struct briefs_extent *ext, void *ctx)
-{
-	(*(int *)ctx)++;
-	return 0;
-}
-
 struct briefs_fill_ctx {
 	struct briefs_extent *arr;
 	int n;
+	int cap;
 };
 
 static int briefs_fill_cb(const struct briefs_extent *ext, void *ctx)
 {
 	struct briefs_fill_ctx *c = ctx;
+
+	if (c->n == c->cap) {
+		int new_cap = c->cap ? c->cap * 2 : 16;
+		struct briefs_extent *grown =
+			kvmalloc_array(new_cap, sizeof(*grown), GFP_KERNEL);
+
+		if (!grown)
+			return -ENOMEM;
+		if (c->n)
+			memcpy(grown, c->arr, c->n * sizeof(*grown));
+		kvfree(c->arr);
+		c->arr = grown;
+		c->cap = new_cap;
+	}
 	c->arr[c->n++] = *ext;
 	return 0;
 }
 
+/*
+ * briefs_collect_all_extents - walk the index into a fresh array.
+ *
+ * The array is sized from num_extents_total (one walk instead of a count walk
+ * followed by a fill walk); the callback grows it if a corrupt tree yields
+ * more extents than the inode claims.  Returns 0 with exts/n set (exts is
+ * NULL iff n == 0), or -ENOMEM/-EIO.
+ */
 static int briefs_collect_all_extents(struct super_block *sb,
 				      struct briefs_inode *di,
 				      struct briefs_extent **exts, int *n)
 {
-	int count = 0, ret;
 	struct briefs_fill_ctx ctx;
+	int ret;
 
 	*exts = NULL;
 	*n = 0;
 
-	ret = briefs_btree_for_each_extent(sb, di, briefs_count_cb, &count);
-	if (ret)
-		return ret;
-	if (count == 0)
-		return 0;
-
-	ctx.arr = kvmalloc_array(count, sizeof(struct briefs_extent),
-				 GFP_KERNEL);
-	if (!ctx.arr)
+	if (di->num_extents_total > INT_MAX / 2)
+		return -ENOMEM;
+	ctx.cap = (int)di->num_extents_total;
+	ctx.arr = ctx.cap ?
+		kvmalloc_array(ctx.cap, sizeof(*ctx.arr), GFP_KERNEL) : NULL;
+	if (ctx.cap && !ctx.arr)
 		return -ENOMEM;
 	ctx.n = 0;
 
@@ -1000,6 +1014,10 @@ static int briefs_collect_all_extents(struct super_block *sb,
 	if (ret) {
 		kvfree(ctx.arr);
 		return ret;
+	}
+	if (ctx.n == 0) {
+		kvfree(ctx.arr);
+		return 0;
 	}
 	*exts = ctx.arr;
 	*n = ctx.n;
