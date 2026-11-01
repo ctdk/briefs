@@ -1052,6 +1052,53 @@ static int briefs_rebuild_extent_list(struct super_block *sb,
 	return 0;
 }
 
+/*
+ * briefs_inline_zero - zero a byte range inside an inline-data inode's inline
+ * area, clamped to the current size.
+ */
+static void briefs_inline_zero(struct briefs_inode_info *binfo, loff_t from,
+			       loff_t to)
+{
+	struct inode *inode = &binfo->vfs_inode;
+
+	from = max_t(loff_t, from, 0);
+	to = min_t(loff_t, to, inode->i_size);
+	if (from < to)
+		memset(binfo->disk_inode.inline_data + from, 0, to - from);
+}
+
+/*
+ * briefs_inline_set_size - resize an inline-data inode in place.
+ *
+ * Zeroes the bytes between the old and new size when shrinking, and, with
+ * @zero_grow, when growing.  A size of 0 clears the inline-data flag and the
+ * whole area.  Sets filesize/i_size and i_blocks (always 0 while inline).
+ * The caller owns extent_lock and the write_begin/write_end pair.
+ */
+static void briefs_inline_set_size(struct briefs_inode_info *binfo,
+				   loff_t new_size, bool zero_grow)
+{
+	struct inode *inode = &binfo->vfs_inode;
+
+	if (new_size < inode->i_size) {
+		memset(binfo->disk_inode.inline_data + new_size, 0,
+		       inode->i_size - new_size);
+	} else if (new_size > inode->i_size && zero_grow) {
+		memset(binfo->disk_inode.inline_data + inode->i_size, 0,
+		       new_size - inode->i_size);
+	}
+
+	if (new_size == 0) {
+		binfo->disk_inode.flags &= ~InodeFlagInlineData;
+		memset(binfo->disk_inode.inline_data, 0,
+		       sizeof(binfo->disk_inode.inline_data));
+	}
+
+	binfo->disk_inode.filesize = new_size;
+	inode->i_size = new_size;
+	inode->i_blocks = 0;
+}
+
 /* briefs_setattr - set file attributes (truncate support).
  * Frees data blocks on truncation, updates the inode on disk.
  */
@@ -1277,11 +1324,7 @@ int briefs_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
 	if (new_size > old_size && (binfo->disk_inode.flags & InodeFlagInlineData)) {
 		if (new_size <= BRIEFS_INODE_INLINE_DATA_SIZE) {
 			briefs_extent_write_begin(binfo);
-			memset(binfo->disk_inode.inline_data + old_size, 0,
-			       new_size - old_size);
-			binfo->disk_inode.filesize = new_size;
-			inode->i_size = new_size;
-			inode->i_blocks = 0;
+			briefs_inline_set_size(binfo, new_size, true);
 			briefs_extent_write_end(binfo);
 
 			briefs_persist_and_journal_inode_warn(inode->i_sb, inode,
@@ -1336,17 +1379,7 @@ int briefs_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
 	/* Inline-data truncate is handled separately. */
 	if (binfo->disk_inode.flags & InodeFlagInlineData) {
 		briefs_extent_write_begin(binfo);
-		if (new_size == 0) {
-			binfo->disk_inode.flags &= ~InodeFlagInlineData;
-			memset(binfo->disk_inode.inline_data, 0,
-			       sizeof(binfo->disk_inode.inline_data));
-		} else {
-			memset(binfo->disk_inode.inline_data + new_size, 0,
-			       old_size - new_size);
-		}
-		binfo->disk_inode.filesize = new_size;
-		inode->i_size = new_size;
-		inode->i_blocks = 0;
+		briefs_inline_set_size(binfo, new_size, true);
 		briefs_extent_write_end(binfo);
 
 		briefs_persist_and_journal_inode_warn(inode->i_sb, inode,
@@ -1807,8 +1840,7 @@ static long briefs_do_punch_hole(struct file *file, loff_t offset, loff_t len)
 
 
 		if (punch_start < punch_end) {
-			memset(binfo->disk_inode.inline_data + punch_start, 0,
-			       punch_end - punch_start);
+			briefs_inline_zero(binfo, punch_start, punch_end);
 			changed = true;
 		}
 
@@ -2996,16 +3028,10 @@ static long briefs_do_zero_range(struct file *file, int mode, loff_t offset,
 
 	if (binfo->disk_inode.flags & InodeFlagInlineData) {
 		if (end <= BRIEFS_INODE_INLINE_DATA_SIZE) {
-			loff_t z_start = max_t(loff_t, offset, 0);
-			loff_t z_end = min_t(loff_t, end, inode->i_size);
-
-			if (z_start < z_end)
-				memset(binfo->disk_inode.inline_data + z_start,
-				       0, z_end - z_start);
+			briefs_inline_zero(binfo, offset, end);
 			if (!(mode & FALLOC_FL_KEEP_SIZE) && end > inode->i_size) {
 				briefs_extent_write_begin(binfo);
-				inode->i_size = end;
-				binfo->disk_inode.filesize = end;
+				briefs_inline_set_size(binfo, end, false);
 				briefs_extent_write_end(binfo);
 				grew_size = true;
 			}
@@ -3648,8 +3674,7 @@ long briefs_fallocate(struct file *file, int mode, loff_t offset, loff_t len)
 		if (end <= BRIEFS_INODE_INLINE_DATA_SIZE) {
 			if (!(mode & FALLOC_FL_KEEP_SIZE) && end > inode->i_size) {
 				briefs_extent_write_begin(binfo);
-				inode->i_size = end;
-				binfo->disk_inode.filesize = end;
+				briefs_inline_set_size(binfo, end, false);
 				briefs_extent_write_end(binfo);
 				changed = true;
 				grew_size = true;
