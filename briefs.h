@@ -1615,6 +1615,11 @@ int briefs_trim_fs(struct super_block *sb, struct fstrim_range *range);
 int briefs_write_inode(struct inode *inode, struct writeback_control *wbc);
 int briefs_inode_sync(struct inode *inode);
 int briefs_promote_inline_data(struct inode *inode);
+void briefs_zero_eof_tail(struct address_space *mapping, loff_t eof);
+void briefs_inline_zero(struct briefs_inode_info *binfo, loff_t from,
+			loff_t to);
+void briefs_inline_set_size(struct briefs_inode_info *binfo,
+			    loff_t new_size, bool zero_grow);
 
 /*
  * Offset-keyed B+ tree extent index (briefs_btree.c).
