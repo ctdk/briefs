@@ -1738,6 +1738,71 @@ static int replay_symlink_data(struct super_block *sb, struct jrn_symlink_data *
 }
 
 /*
+ * The replay maps are single-threaded at mount and share one shape: an hlist
+ * keyed by a u64 member.  DEFINE_REPLAY_HASH() emits a find and a
+ * find-or-insert-zerod pair for one map; DEFINE_REPLAY_HASH_FREE() emits its
+ * teardown.  Each map keeps only the accessor its callers need.
+ */
+#define DEFINE_REPLAY_HASH(name, field, entry, key_member)		\
+static struct entry *replay_##name##_find(struct briefs_journal *j,	\
+					  u64 key)			\
+{									\
+	struct entry *e;						\
+									\
+	hash_for_each_possible(j->field, e, node, key)			\
+		if (e->key_member == key)				\
+			return e;					\
+	return NULL;							\
+}									\
+									\
+static struct entry *replay_##name##_insert(struct briefs_journal *j,	\
+					    u64 key)			\
+{									\
+	struct entry *e = replay_##name##_find(j, key);			\
+									\
+	if (e)								\
+		return e;						\
+	e = kmalloc(sizeof(*e), GFP_KERNEL);				\
+	if (!e)								\
+		return NULL;						\
+	memset(e, 0, sizeof(*e));					\
+	e->key_member = key;						\
+	hash_add(j->field, &e->node, key);				\
+	return e;							\
+}
+
+#define DEFINE_REPLAY_HASH_FREE(name, field, entry)			\
+static void replay_##name##_free_all(struct briefs_journal *j)		\
+{									\
+	struct entry *e;						\
+	struct hlist_node *tmp;						\
+	int bkt;							\
+									\
+	hash_for_each_safe(j->field, bkt, tmp, e, node) {		\
+		hash_del(&e->node);					\
+		kfree(e);						\
+	}								\
+}
+
+DEFINE_REPLAY_HASH(xattr_final, replay_xattr_final,
+		   briefs_replay_xattr_final, ino)
+DEFINE_REPLAY_HASH(xattr_next, replay_xattr_next,
+		   briefs_replay_xattr_next, phys)
+DEFINE_REPLAY_HASH(xattr_live, replay_xattr_live,
+		   briefs_replay_xattr_live, phys)
+DEFINE_REPLAY_HASH(pin_map, replay_pin_map, briefs_replay_pin, ino)
+DEFINE_REPLAY_HASH(nlink_hash, replay_nlink_hash, briefs_replay_nlink, ino)
+
+DEFINE_REPLAY_HASH_FREE(xattr_final, replay_xattr_final,
+			briefs_replay_xattr_final)
+DEFINE_REPLAY_HASH_FREE(xattr_next, replay_xattr_next,
+			briefs_replay_xattr_next)
+DEFINE_REPLAY_HASH_FREE(xattr_live, replay_xattr_live,
+			briefs_replay_xattr_live)
+DEFINE_REPLAY_HASH_FREE(pin_map, replay_pin_map, briefs_replay_pin)
+DEFINE_REPLAY_HASH_FREE(nlink_hash, replay_nlink_hash, briefs_replay_nlink)
+
+/*
  * Pass-1 helper: record @ino's final xattr_offset (last JRN_INODE_FULL in
  * journal order wins).  Called from apply_record() during the reservation
  * pre-scan so pass-2's replay_xattr_data() can decide whether a stale content
@@ -1747,19 +1812,11 @@ static int replay_symlink_data(struct super_block *sb, struct jrn_symlink_data *
 static int replay_xattr_final_set(struct briefs_journal *j, u64 ino,
 				  u64 xattr_offset)
 {
-	struct briefs_replay_xattr_final *e;
+	struct briefs_replay_xattr_final *e = replay_xattr_final_insert(j, ino);
 
-	hash_for_each_possible(j->replay_xattr_final, e, node, ino)
-		if (e->ino == ino) {
-			e->xattr_offset = xattr_offset;
-			return 0;
-		}
-	e = kmalloc(sizeof(*e), GFP_KERNEL);
 	if (!e)
 		return -ENOMEM;
-	e->ino = ino;
 	e->xattr_offset = xattr_offset;
-	hash_add(j->replay_xattr_final, &e->node, ino);
 	return 0;
 }
 
@@ -1802,19 +1859,11 @@ static int replay_trie_root_add(struct briefs_journal *j, u64 root_ref)
  */
 static int replay_pin_set(struct briefs_journal *j, u64 ino, u64 root_ref)
 {
-	struct briefs_replay_pin *e;
+	struct briefs_replay_pin *e = replay_pin_map_insert(j, ino);
 
-	hash_for_each_possible(j->replay_pin_map, e, node, ino)
-		if (e->ino == ino) {
-			e->root_ref = root_ref;
-			return 0;
-		}
-	e = kmalloc(sizeof(*e), GFP_KERNEL);
 	if (!e)
 		return -ENOMEM;
-	e->ino = ino;
 	e->root_ref = root_ref;
-	hash_add(j->replay_pin_map, &e->node, ino);
 	return 0;
 }
 
@@ -1825,12 +1874,9 @@ static int replay_pin_set(struct briefs_journal *j, u64 ino, u64 root_ref)
  */
 u64 briefs_journal_replay_pin_get(struct briefs_journal *j, u64 ino)
 {
-	struct briefs_replay_pin *e;
+	struct briefs_replay_pin *e = replay_pin_map_find(j, ino);
 
-	hash_for_each_possible(j->replay_pin_map, e, node, ino)
-		if (e->ino == ino)
-			return e->root_ref;
-	return 0;
+	return e ? e->root_ref : 0;
 }
 
 /*
@@ -1854,57 +1900,29 @@ static u64 xattr_rec_next_block(const void *data, u32 used_size)
 static int replay_xattr_next_set(struct briefs_journal *j, u64 phys,
 				 u64 next_block)
 {
-	struct briefs_replay_xattr_next *e;
+	struct briefs_replay_xattr_next *e = replay_xattr_next_insert(j, phys);
 
-	hash_for_each_possible(j->replay_xattr_next, e, node, phys)
-		if (e->phys == phys) {
-			e->next_block = next_block;
-			return 0;
-		}
-
-	e = kmalloc(sizeof(*e), GFP_KERNEL);
 	if (!e)
 		return -ENOMEM;
-	e->phys = phys;
 	e->next_block = next_block;
-	hash_add(j->replay_xattr_next, &e->node, phys);
 	return 0;
 }
 
 static u64 replay_xattr_next_get(struct briefs_journal *j, u64 phys)
 {
-	struct briefs_replay_xattr_next *e;
+	struct briefs_replay_xattr_next *e = replay_xattr_next_find(j, phys);
 
-	hash_for_each_possible(j->replay_xattr_next, e, node, phys)
-		if (e->phys == phys)
-			return e->next_block;
-	return 0;
+	return e ? e->next_block : 0;
 }
 
 static int replay_xattr_live_add(struct briefs_journal *j, u64 phys)
 {
-	struct briefs_replay_xattr_live *e;
-
-	hash_for_each_possible(j->replay_xattr_live, e, node, phys)
-		if (e->phys == phys)
-			return 0;
-
-	e = kmalloc(sizeof(*e), GFP_KERNEL);
-	if (!e)
-		return -ENOMEM;
-	e->phys = phys;
-	hash_add(j->replay_xattr_live, &e->node, phys);
-	return 0;
+	return replay_xattr_live_insert(j, phys) ? 0 : -ENOMEM;
 }
 
 static bool replay_xattr_live_get(struct briefs_journal *j, u64 phys)
 {
-	struct briefs_replay_xattr_live *e;
-
-	hash_for_each_possible(j->replay_xattr_live, e, node, phys)
-		if (e->phys == phys)
-			return true;
-	return false;
+	return replay_xattr_live_find(j, phys) != NULL;
 }
 
 /*
@@ -1969,29 +1987,12 @@ static bool replay_inode_allocated(struct briefs_sb_info *bsi, u64 ino)
 
 static struct briefs_replay_nlink *replay_nlink_find(struct briefs_journal *j, u64 ino)
 {
-	struct briefs_replay_nlink *e;
-
-	hash_for_each_possible(j->replay_nlink_hash, e, node, ino)
-		if (e->ino == ino)
-			return e;
-	return NULL;
+	return replay_nlink_hash_find(j, ino);
 }
 
 static struct briefs_replay_nlink *replay_nlink_get(struct briefs_journal *j, u64 ino)
 {
-	struct briefs_replay_nlink *e = replay_nlink_find(j, ino);
-
-	if (e)
-		return e;
-
-	e = kmalloc(sizeof(*e), GFP_KERNEL);
-	if (!e)
-		return NULL;
-	e->ino = ino;
-	e->link_count = 0;
-	e->subdir_count = 0;
-	hash_add(j->replay_nlink_hash, &e->node, ino);
-	return e;
+	return replay_nlink_hash_insert(j, ino);
 }
 
 static int replay_nlink_inc_link(struct briefs_journal *j, u64 ino)
@@ -2012,18 +2013,6 @@ static int replay_nlink_inc_subdir(struct briefs_journal *j, u64 ino)
 		return -ENOMEM;
 	e->subdir_count++;
 	return 0;
-}
-
-static void replay_nlink_free_all(struct briefs_journal *j)
-{
-	struct briefs_replay_nlink *e;
-	struct hlist_node *tmp;
-	int bkt;
-
-	hash_for_each_safe(j->replay_nlink_hash, bkt, tmp, e, node) {
-		hash_del(&e->node);
-		kfree(e);
-	}
 }
 
 /*
@@ -2235,8 +2224,8 @@ static int apply_record(struct super_block *sb, u32 rec_type, void *rec_data,
  * block.
  *
  * Returns 1 for a JRN_CHECKPOINT marker (valid, but not applied), 0 when the
- * record validates and *@rec_type/*@rec_data/*@rec_data_len/*@rec_size are
- * filled in, or -EIO on a bad header, an overflow or a checksum mismatch.
+ * record validates and *@rec_type, *@rec_data, *@rec_data_len and *@rec_size
+ * are filled in, or -EIO on a bad header, an overflow or a checksum mismatch.
  * @legacy_checksum_warned is the per-block one-shot warning flag.
  */
 static int journal_parse_record(struct buffer_head *bh, u64 block, u64 rec_off,
@@ -2593,7 +2582,7 @@ static int replay_reconcile_nlinks(struct super_block *sb)
 		iter = briefs_trie_iter_alloc();
 		if (!iter) {
 			brelse(bh);
-			replay_nlink_free_all(j);
+			replay_nlink_hash_free_all(j);
 			return -ENOMEM;
 		}
 
@@ -2608,7 +2597,7 @@ static int replay_reconcile_nlinks(struct super_block *sb)
 				if (ret) {
 					briefs_trie_iter_free(iter);
 					brelse(bh);
-					replay_nlink_free_all(j);
+					replay_nlink_hash_free_all(j);
 					return ret;
 				}
 			}
@@ -2618,7 +2607,7 @@ static int replay_reconcile_nlinks(struct super_block *sb)
 				if (ret) {
 					briefs_trie_iter_free(iter);
 					brelse(bh);
-					replay_nlink_free_all(j);
+					replay_nlink_hash_free_all(j);
 					return ret;
 				}
 			}
@@ -2638,7 +2627,7 @@ static int replay_reconcile_nlinks(struct super_block *sb)
 			 */
 			pr_err("briefs: nlink reconcile: directory %llu trie walk aborted (%d), leaving on-disk nlinks unpatched\n",
 			       ino, walk_ret);
-			replay_nlink_free_all(j);
+			replay_nlink_hash_free_all(j);
 			return 0;
 		}
 
@@ -2696,7 +2685,7 @@ static int replay_reconcile_nlinks(struct super_block *sb)
 			cond_resched();
 	}
 
-	replay_nlink_free_all(j);
+	replay_nlink_hash_free_all(j);
 
 	pr_debug("briefs: replay reconciled nlinks for %u inodes\n", patched);
 	return 0;
@@ -2941,42 +2930,14 @@ replay_done:
 	}
 	/* The owner map holds no allocations of its own. */
 	xa_destroy(&j->replay_trie_excluded);
-	/* Free the pass-1 xattr replay maps (blocks stay as pass-1 left them). */
-	{
-		struct briefs_replay_xattr_final *f;
-		struct briefs_replay_xattr_next *n;
-		struct briefs_replay_xattr_live *l;
-		struct hlist_node *tmp;
-		int bkt;
-
-		hash_for_each_safe(j->replay_xattr_final, bkt, tmp, f, node) {
-			hash_del(&f->node);
-			kfree(f);
-		}
-
-		hash_for_each_safe(j->replay_xattr_next, bkt, tmp, n, node) {
-			hash_del(&n->node);
-			kfree(n);
-		}
-
-		hash_for_each_safe(j->replay_xattr_live, bkt, tmp, l, node) {
-			hash_del(&l->node);
-			kfree(l);
-		}
-
-		/* Free the pass-1 pin-map entries. */
-		{
-			struct briefs_replay_pin *p;
-
-			hash_for_each_safe(j->replay_pin_map, bkt, tmp, p, node) {
-				hash_del(&p->node);
-				kfree(p);
-			}
-		}
-
-		/* Free the pass-3 nlink-reconciliation map entries. */
-		replay_nlink_free_all(j);
-	}
+	/* Free the pass-1 xattr replay maps (blocks stay as pass-1 left them),
+	 * the pass-1 pin map and the pass-3 nlink-reconciliation map.
+	 */
+	replay_xattr_final_free_all(j);
+	replay_xattr_next_free_all(j);
+	replay_xattr_live_free_all(j);
+	replay_pin_map_free_all(j);
+	replay_nlink_hash_free_all(j);
 	return ret;
 }
 
