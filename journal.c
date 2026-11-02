@@ -3125,6 +3125,52 @@ static int journal_force_blocks_wait_unlocked(struct briefs_journal *j,
 }
 
 /*
+ * journal_commit_tail_locked - advance the durable journal tail to this
+ * sync's own boundary.
+ *
+ * Only our own boundary (own_next), never the racing j->write_pos: blocks
+ * flushed past our sync_end by a concurrent
+ * briefs_journal_flush_cur_block_locked() have not been forced by any sync
+ * yet, so committing to the current write_pos would make their records
+ * discoverable while their blocks are still only in the buffer cache.  The
+ * own_count vs committed_count comparison keeps the commit from moving
+ * backwards when a wider concurrent sync has already committed past us (ring
+ * block numbers are not orderable).  Replay is idempotent, so the caller's
+ * metadata flush may safely run after this commit: a crash in between replays
+ * the now-durable records and re-derives the on-disk state.
+ *
+ * own_next == journal_log_start is the transient inside a checkpoint's
+ * internal sync (the back-pressure entry fires the checkpoint pre-advance
+ * precisely so this is the only shape that reaches the commit point there):
+ * the sync wrote and advanced onto the oldest live block, and committing
+ * log_end = own_next would persist an EMPTY window -- clobbering the
+ * discoverable tail of the previous lap if we crashed between this superblock
+ * write and the retire moments later.  The retire's own superblock persist is
+ * the authoritative one: it first flushes all owned metadata and the allocator
+ * bitmaps (making the just-written block's records unnecessary), then sets
+ * log_start = log_end = write_pos.  Skip the commit here so only the retire
+ * ever moves the tail across a lap boundary.
+ */
+static int journal_commit_tail_locked(struct briefs_journal *j, u64 own_next,
+				      u64 own_count)
+{
+	int ret;
+
+	if (own_count <= j->committed_count ||
+	    own_next == le64_to_cpu(j->sb->journal_log_start))
+		return 0;
+
+	j->sb->journal_log_end = cpu_to_le64(own_next);
+	ret = briefs_journal_sync_superblock(j);
+	if (ret) {
+		pr_err("briefs: failed to persist journal tail after sync: %d\n", ret);
+		return ret;
+	}
+	j->committed_count = own_count;
+	return 0;
+}
+
+/*
  * Sync dirty journal block to disk
  * Flushes the current block, advances write_pos.
  *
@@ -3276,44 +3322,9 @@ static int __briefs_journal_sync_locked(struct briefs_journal *j, bool checkpoin
 	if (ret)
 		return ret;
 
-	/*
-	 * Commit point: advance journal_log_end so crash recovery can find
-	 * these records.  Only our own boundary (own_next), never the racing
-	 * j->write_pos: blocks flushed past our sync_end by a concurrent
-	 * briefs_journal_flush_cur_block_locked() have not been forced by any
-	 * sync yet, so committing to the current write_pos would make their
-	 * records discoverable while their blocks are still only in the
-	 * buffer cache.  The own_count vs committed_count comparison keeps the
-	 * commit from moving backwards when a wider concurrent sync has
-	 * already committed past us (ring block numbers are not orderable).
-	 * Replay is idempotent, so the metadata flush below may safely run
-	 * after the commit: a crash in between replays the now-durable
-	 * records and re-derives the on-disk state.
-	 *
-	 * own_next == journal_log_start is the transient inside a
-	 * checkpoint's internal sync (the back-pressure entry above fires the
-	 * checkpoint pre-advance precisely so this is the only shape that
-	 * reaches the commit point there): the sync wrote and advanced onto
-	 * the oldest live block, and committing log_end = own_next would
-	 * persist an EMPTY window -- clobbering the discoverable tail of the
-	 * previous lap if we crashed between this superblock write and the
-	 * retire moments later.  The retire's own superblock persist is the
-	 * authoritative one: it first flushes all owned metadata and the
-	 * allocator bitmaps (making the just-written block's records
-	 * unnecessary), then sets log_start = log_end = write_pos.  Skip the
-	 * commit here so only the retire ever moves the tail across a lap
-	 * boundary.
-	 */
-	if (own_count > j->committed_count &&
-	    own_next != le64_to_cpu(j->sb->journal_log_start)) {
-		j->sb->journal_log_end = cpu_to_le64(own_next);
-		ret = briefs_journal_sync_superblock(j);
-		if (ret) {
-			pr_err("briefs: failed to persist journal tail after sync: %d\n", ret);
-			return ret;
-		}
-		j->committed_count = own_count;
-	}
+	ret = journal_commit_tail_locked(j, own_next, own_count);
+	if (ret)
+		return ret;
 
 	/*
 	 * Release j->write_lock before the slow metadata flush.  Other threads
