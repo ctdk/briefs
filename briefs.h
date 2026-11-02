@@ -1614,6 +1614,7 @@ void briefs_free_blocks_range(struct briefs_sb_info *bsi, u64 phys_start, u64 le
 int briefs_trim_fs(struct super_block *sb, struct fstrim_range *range);
 int briefs_write_inode(struct inode *inode, struct writeback_control *wbc);
 int briefs_inode_sync(struct inode *inode);
+int briefs_promote_inline_data(struct inode *inode);
 
 /*
  * Offset-keyed B+ tree extent index (briefs_btree.c).

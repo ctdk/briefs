@@ -137,4 +137,17 @@ struct briefs_commit_range_fresh {
 #define BRIEFS_IOC_COMMIT_RANGE		_IOW('X', 131, struct briefs_commit_range)
 #define BRIEFS_IOC_SWAPEXT		_IOWR('X', 109, struct briefs_swapext)
 
+#ifdef __KERNEL__
+struct file;
+
+long briefs_ioc_exchange_range(struct file *file,
+			       struct briefs_exchange_range __user *argp);
+long briefs_ioc_start_commit(struct file *file,
+			     struct briefs_commit_range __user *argp);
+long briefs_ioc_commit_range(struct file *file,
+			     struct briefs_commit_range __user *argp);
+long briefs_ioc_swapext(struct file *file,
+			struct briefs_swapext __user *argp);
+#endif /* __KERNEL__ */
+
 #endif /* _BRIEFS_EXCHANGE_H */
