@@ -482,21 +482,9 @@ int briefs_journal_inode_full(struct briefs_journal *j, struct inode *inode,
  * which guard on !journal->in_replay) keep their own guard and are NOT routed
  * here -- the wrapper journals unconditionally.
  */
-static inline int briefs_persist_and_journal_inode(struct super_block *sb,
-						    struct inode *vfs_inode,
-						    struct briefs_inode *di,
-						    bool sync)
-{
-	struct briefs_disk_inode disk_di;
-	int ret;
-
-	ret = briefs_persist_disk_inode(sb, vfs_inode->i_ino, di, sync);
-	if (ret)
-		return ret;
-	briefs_cpu_inode_to_disk(di, &disk_di);
-	briefs_journal_inode_full(briefs_sb(sb)->journal, vfs_inode, &disk_di);
-	return 0;
-}
+int briefs_persist_and_journal_inode(struct super_block *sb,
+				     struct inode *vfs_inode,
+				     struct briefs_inode *di, bool sync);
 
 /*
  * briefs_persist_and_journal_inode_warn - the discard variant: persist + journal
@@ -505,14 +493,9 @@ static inline int briefs_persist_and_journal_inode(struct super_block *sb,
  * ~10 discard sites don't each open-code it.  Always async (sync=false): the
  * discard path is never a replay/sync persist.
  */
-static inline void briefs_persist_and_journal_inode_warn(struct super_block *sb,
-							  struct inode *vfs_inode,
-							  struct briefs_inode *di)
-{
-	if (briefs_persist_and_journal_inode(sb, vfs_inode, di, false))
-		pr_warn_ratelimited("briefs: inode %lu persist+journal failed\n",
-				    (unsigned long)vfs_inode->i_ino);
-}
+void briefs_persist_and_journal_inode_warn(struct super_block *sb,
+					   struct inode *vfs_inode,
+					   struct briefs_inode *di);
 
 /*
  * briefs_journal_current_inode - journal a full snapshot of @inode's in-memory
@@ -522,14 +505,7 @@ static inline void briefs_persist_and_journal_inode_warn(struct super_block *sb,
  * mutator uses.  briefs_journal_inode_full() ignores a NULL journal and an
  * in-replay journal, so callers need no guard.
  */
-static inline int briefs_journal_current_inode(struct briefs_journal *j,
-					       struct inode *inode)
-{
-	struct briefs_disk_inode disk_di;
-
-	briefs_cpu_inode_to_disk(&briefs_i(inode)->disk_inode, &disk_di);
-	return briefs_journal_inode_full(j, inode, &disk_di);
-}
+int briefs_journal_current_inode(struct briefs_journal *j, struct inode *inode);
 
 /* Flush pending inode snapshots to the journal. Called at syscall boundaries
  * (e.g., end of setattr, fallocate, punch_hole) and by briefs_journal_sync()

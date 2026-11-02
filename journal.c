@@ -1442,6 +1442,46 @@ int briefs_journal_inode_update(struct briefs_journal *j,
 }
 
 /*
+ * Persist a CPU inode to its on-disk block and journal a full on-disk snapshot
+ * of it.  The snapshot is built and logged only when persist succeeded (a
+ * persist failure leaves the on-disk inode unchanged, so logging a newer
+ * snapshot would diverge it).
+ */
+int briefs_persist_and_journal_inode(struct super_block *sb,
+				     struct inode *vfs_inode,
+				     struct briefs_inode *di, bool sync)
+{
+	struct briefs_disk_inode disk_di;
+	int ret;
+
+	ret = briefs_persist_disk_inode(sb, vfs_inode->i_ino, di, sync);
+	if (ret)
+		return ret;
+	briefs_cpu_inode_to_disk(di, &disk_di);
+	briefs_journal_inode_full(briefs_sb(sb)->journal, vfs_inode, &disk_di);
+	return 0;
+}
+
+/* The discard variant: persist + journal, warning (rate-limited) on error. */
+void briefs_persist_and_journal_inode_warn(struct super_block *sb,
+					   struct inode *vfs_inode,
+					   struct briefs_inode *di)
+{
+	if (briefs_persist_and_journal_inode(sb, vfs_inode, di, false))
+		pr_warn_ratelimited("briefs: inode %lu persist+journal failed\n",
+				    (unsigned long)vfs_inode->i_ino);
+}
+
+/* Journal a full snapshot of @inode's in-memory disk inode. */
+int briefs_journal_current_inode(struct briefs_journal *j, struct inode *inode)
+{
+	struct briefs_disk_inode disk_di;
+
+	briefs_cpu_inode_to_disk(&briefs_i(inode)->disk_inode, &disk_di);
+	return briefs_journal_inode_full(j, inode, &disk_di);
+}
+
+/*
  * Cleanup journal
  */
 void briefs_journal_cleanup(struct briefs_journal *j) {
