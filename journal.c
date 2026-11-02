@@ -3171,6 +3171,47 @@ static int journal_commit_tail_locked(struct briefs_journal *j, u64 own_next,
 }
 
 /*
+ * journal_post_sync_checkpoints_locked - checkpoint after a completed sync
+ * if the periodic threshold or ring back-pressure calls for one.
+ *
+ * Both checkpoints are best-effort: the records this sync wrote are already
+ * durable, so a failure is logged and the sync still succeeds.
+ */
+static void journal_post_sync_checkpoints_locked(struct briefs_journal *j,
+						 bool checkpoint)
+{
+	int ret;
+
+	/*
+	 * Periodic checkpoint: if we've accumulated enough records since
+	 * the last checkpoint, flush one now.  This prevents the journal
+	 * from growing unbounded between unmounts and limits replay time.
+	 */
+	if (checkpoint && j->records_since_checkpoint >= JRN_CHECKPOINT_INTERVAL) {
+		ret = __briefs_journal_checkpoint_locked(j);
+		if (ret)
+			pr_warn("briefs: periodic checkpoint failed: %d\n", ret);
+	}
+
+	/*
+	 * Back-pressure: if the next block to write would catch up to the
+	 * oldest uncheckpointed block, force a checkpoint now to retire the
+	 * tail before it is overwritten.  This protects records whose
+	 * on-disk metadata has not yet been checkpointed (directory creates
+	 * under a stream of O_SYNC writes -- generic/737).
+	 */
+	if (!j->in_checkpoint &&
+	    briefs_journal_next_block(j, j->write_pos) ==
+	    le64_to_cpu(j->sb->journal_log_start)) {
+		pr_debug("briefs: journal ring full, back-pressure checkpoint at write_pos=%llu\n",
+			 j->write_pos);
+		ret = __briefs_journal_checkpoint_locked(j);
+		if (ret)
+			pr_warn("briefs: back-pressure checkpoint failed: %d\n", ret);
+	}
+}
+
+/*
  * Sync dirty journal block to disk
  * Flushes the current block, advances write_pos.
  *
@@ -3368,33 +3409,7 @@ static int __briefs_journal_sync_locked(struct briefs_journal *j, bool checkpoin
 
 	pr_debug("briefs: journal synced, write_pos=%llu\n", j->write_pos);
 
-	/*
-	 * Periodic checkpoint: if we've accumulated enough records since
-	 * the last checkpoint, flush one now.  This prevents the journal
-	 * from growing unbounded between unmounts and limits replay time.
-	 */
-	if (checkpoint && j->records_since_checkpoint >= JRN_CHECKPOINT_INTERVAL) {
-		ret = __briefs_journal_checkpoint_locked(j);
-		if (ret)
-			pr_warn("briefs: periodic checkpoint failed: %d\n", ret);
-	}
-
-	/*
-	 * Back-pressure: if the next block to write would catch up to the
-	 * oldest uncheckpointed block, force a checkpoint now to retire the
-	 * tail before it is overwritten.  This protects records whose
-	 * on-disk metadata has not yet been checkpointed (directory creates
-	 * under a stream of O_SYNC writes -- generic/737).
-	 */
-	if (!j->in_checkpoint &&
-	    briefs_journal_next_block(j, j->write_pos) ==
-	    le64_to_cpu(j->sb->journal_log_start)) {
-		pr_debug("briefs: journal ring full, back-pressure checkpoint at write_pos=%llu\n",
-			 j->write_pos);
-		ret = __briefs_journal_checkpoint_locked(j);
-		if (ret)
-			pr_warn("briefs: back-pressure checkpoint failed: %d\n", ret);
-	}
+	journal_post_sync_checkpoints_locked(j, checkpoint);
 
 	return 0;
 }
