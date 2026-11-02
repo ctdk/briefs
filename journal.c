@@ -2222,6 +2222,131 @@ static int apply_record(struct super_block *sb, u32 rec_type, void *rec_data,
 }
 
 /*
+ * journal_parse_record - validate and locate one record inside a journal
+ * block.
+ *
+ * Returns 1 for a JRN_CHECKPOINT marker (valid, but not applied), 0 when the
+ * record validates and *@rec_type/*@rec_data/*@rec_data_len/*@rec_size are
+ * filled in, or -EIO on a bad header, an overflow or a checksum mismatch.
+ * @legacy_checksum_warned is the per-block one-shot warning flag.
+ */
+static int journal_parse_record(struct buffer_head *bh, u64 block, u64 rec_off,
+				u32 index, bool *legacy_checksum_warned,
+				u32 *rec_type, void **rec_data,
+				u32 *rec_data_len, u32 *rec_size)
+{
+	struct journal_record_hdr *rh = (struct journal_record_hdr *)(bh->b_data + rec_off);
+	u32 type = le32_to_cpu(rh->type);
+	u32 data_len = le32_to_cpu(rh->data_len);
+	void *data;
+
+	if (type <= JRN_NONE || type >= JRN_END) {
+		pr_warn("briefs: invalid record type=%u at block=%llu\n", type, block);
+		return -EIO;
+	}
+
+	if (rec_off + sizeof(*rh) + data_len > JOURNAL_BLOCK_SIZE) {
+		pr_err("briefs: journal record overflows block at block=%llu (rec_off=%llu data_len=%u)\n",
+		       block, rec_off, data_len);
+		return -EIO;
+	}
+
+	data = bh->b_data + rec_off + sizeof(*rh);
+
+	if (le32_to_cpu(rh->checksum) == 0) {
+		if (!*legacy_checksum_warned) {
+			pr_warn("briefs: legacy journal record with no checksum at block=%llu; skipping CRC verification for this replay\n",
+				block);
+			*legacy_checksum_warned = true;
+		}
+	} else if (verify_record_checksum(rh, data) != 0) {
+		pr_err("briefs: journal checksum mismatch at block=%llu record=%u type=%u\n",
+		       block, index, type);
+		return -EIO;
+	}
+
+	*rec_type = type;
+	*rec_data = data;
+	*rec_data_len = data_len;
+	*rec_size = sizeof(*rh) + data_len;
+
+	return type == JRN_CHECKPOINT ? 1 : 0;
+}
+
+/*
+ * journal_apply_block - parse and apply every record in one validated block.
+ *
+ * Counters accumulate into @records and @errors.  Returns -EIO when a record
+ * cannot be parsed; the caller owns @bh.
+ */
+static int journal_apply_block(struct super_block *sb, struct buffer_head *bh,
+			       u64 block, bool reserve_only, u32 *records,
+			       u32 *errors)
+{
+	struct journal_block_header *hdr = (struct journal_block_header *)bh->b_data;
+	const char *pass = reserve_only ? "pass1" : "pass2";
+	u64 rec_off = sizeof(struct journal_block_header);
+	u32 rec_count = le32_to_cpu(hdr->record_count);
+	bool legacy_checksum_warned = false;
+
+	/*
+	 * 392 evidence pass: per-block, unconditional.  block_seq must increase
+	 * monotonically around the window; a stale (previous-lap) block breaks
+	 * the sequence.
+	 */
+	pr_debug("briefs: replay %s block=%llu seq=%u recs=%u\n",
+		 pass, (unsigned long long)block,
+		 le32_to_cpu(hdr->block_seq), rec_count);
+	for (u32 i = 0; i < rec_count && rec_off < JOURNAL_BLOCK_SIZE; i++) {
+		u32 rec_type, rec_data_len, rec_size;
+		void *rec_data;
+		int ret;
+
+		ret = journal_parse_record(bh, block, rec_off, i,
+					   &legacy_checksum_warned, &rec_type,
+					   &rec_data, &rec_data_len, &rec_size);
+		if (ret < 0)
+			return ret;
+		if (ret > 0) {
+			rec_off += rec_size;
+			continue;
+		}
+
+		pr_debug("briefs: replay %s record type=%u len=%u block=%llu rec=%u\n",
+			 pass, rec_type, rec_data_len, block, i);
+
+		ret = apply_record(sb, rec_type, rec_data, rec_data_len,
+				   reserve_only);
+		if (ret) {
+			/*
+			 * -EINVAL/-ENOENT means freed inode - skippable,
+			 * don't count as error.  -EIO or other errors mean
+			 * real I/O failure - should fail mount.
+			 */
+			if (ret == -EINVAL || ret == -ENOENT) {
+				/*
+				 * Skippable - freed inode, already logged at
+				 * debug level.  392 evidence pass:
+				 * unconditional — a swallowed error here is
+				 * invisible everywhere else.
+				 */
+				pr_info("briefs: replay skip type=%u block=%llu rec=%u ret=%d\n",
+					rec_type, (unsigned long long)block, i,
+					ret);
+			} else {
+				pr_err("briefs: replay FAILED for record type=%u: %d\n",
+				       rec_type, ret);
+				(*errors)++;
+			}
+		}
+		(*records)++;
+		rec_off += rec_size;
+	}
+
+	return 0;
+}
+
+/*
  * Walk the journal from journal_log_start to journal_log_end once, applying
  * each record via apply_record().  When reserve_only is true this is the
  * reservation pre-scan; otherwise it is the full apply pass.  Returns 0 on
@@ -2237,26 +2362,32 @@ static int walk_journal(struct briefs_journal *j, struct super_block *sb,
 	u32 records = 0, blocks = 0, errors = 0;
 
 	while (cur != end) {
+		struct journal_block_header *hdr;
+		struct buffer_head *bh;
+		u32 block_magic;
+		int ret;
+
 		/* The checkpoint block (journal_end - 1) is a reserved marker, not
 		 * part of the replay-able record stream: the write path
 		 * (briefs_journal_write_record / briefs_journal_sync) skips it when
 		 * advancing write_pos, so ordinary records never land there -- only
 		 * a single JRN_CHECKPOINT marker record does, and that is ignored
-		 * during replay (see the JRN_CHECKPOINT case below, which continues
-		 * without apply_record()).  When the live range wraps, next_block()
-		 * lands on it mid-walk; reading and validating it as an ordinary
-		 * record block fails whenever its on-disk content is stale from a
-		 * prior mount (correct header magic, but a stale/garbage record
-		 * type) -- the intermittent "invalid record type" replay failure.
-		 * Skip it here, mirroring the write path.  Neither log_start nor
-		 * log_end can equal it (write_pos never advances onto it), so this
-		 * only fires mid-traversal and never skips a real record block. */
+		 * during replay (journal_parse_record() reports it as skippable).
+		 * When the live range wraps, next_block() lands on it mid-walk;
+		 * reading and validating it as an ordinary record block fails
+		 * whenever its on-disk content is stale from a prior mount (correct
+		 * header magic, but a stale/garbage record type) -- the intermittent
+		 * "invalid record type" replay failure.  Skip it here, mirroring the
+		 * write path.  Neither log_start nor log_end can equal it (write_pos
+		 * never advances onto it), so this only fires mid-traversal and
+		 * never skips a real record block.
+		 */
 		if (cur == j->checkpoint_block) {
 			cur = briefs_journal_next_block(j, cur);
 			continue;
 		}
 
-		struct buffer_head *bh = briefs_journal_read_block(j, cur);
+		bh = briefs_journal_read_block(j, cur);
 		if (!bh) {
 			pr_err("briefs: journal replay failed at block=%llu\n", cur);
 			return -EIO;
@@ -2264,8 +2395,8 @@ static int walk_journal(struct briefs_journal *j, struct super_block *sb,
 
 		blocks++;
 
-		struct journal_block_header *hdr = (struct journal_block_header *)bh->b_data;
-		u32 block_magic = le32_to_cpu(hdr->magic);
+		hdr = (struct journal_block_header *)bh->b_data;
+		block_magic = le32_to_cpu(hdr->magic);
 		if (block_magic != JOURNAL_MAGIC && block_magic != CHECKPOINT_MAGIC) {
 			pr_warn("briefs: invalid journal magic at block=%llu (got=0x%08x, expected=0x%08x)\n",
 				cur, block_magic, JOURNAL_MAGIC);
@@ -2273,82 +2404,12 @@ static int walk_journal(struct briefs_journal *j, struct super_block *sb,
 			break;
 		}
 
-		u64 rec_off = sizeof(struct journal_block_header);
-		bool legacy_checksum_warned = false;
-		u32 rec_count = le32_to_cpu(hdr->record_count);
-
-		/* 392 evidence pass: per-block, unconditional.  block_seq must
-		 * increase monotonically around the window; a stale (previous-lap)
-		 * block breaks the sequence. */
-		pr_debug("briefs: replay %s block=%llu seq=%u recs=%u\n",
-			reserve_only ? "pass1" : "pass2",
-			(unsigned long long)cur,
-			le32_to_cpu(hdr->block_seq), rec_count);
-		for (u32 i = 0; i < rec_count && rec_off < JOURNAL_BLOCK_SIZE; i++) {
-			struct journal_record_hdr *rh = (struct journal_record_hdr *)(bh->b_data + rec_off);
-			u32 rec_type = le32_to_cpu(rh->type);
-			u32 rec_data_len = le32_to_cpu(rh->data_len);
-
-			if (rec_type <= JRN_NONE || rec_type >= JRN_END) {
-				pr_warn("briefs: invalid record type=%u at block=%llu\n", rec_type, cur);
-				brelse(bh);
-				return -EIO;
-			}
-
-			if (rec_off + sizeof(*rh) + rec_data_len > JOURNAL_BLOCK_SIZE) {
-				pr_err("briefs: journal record overflows block at block=%llu (rec_off=%llu data_len=%u)\n",
-				       cur, rec_off, rec_data_len);
-				brelse(bh);
-				return -EIO;
-			}
-
-			void *rec_data = bh->b_data + rec_off + sizeof(*rh);
-
-			if (le32_to_cpu(rh->checksum) == 0) {
-				if (!legacy_checksum_warned) {
-					pr_warn("briefs: legacy journal record with no checksum at block=%llu; skipping CRC verification for this replay\n",
-					        cur);
-					legacy_checksum_warned = true;
-				}
-			} else if (verify_record_checksum(rh, rec_data) != 0) {
-				pr_err("briefs: journal checksum mismatch at block=%llu record=%u type=%u\n",
-				       cur, i, rec_type);
-				brelse(bh);
-				return -EIO;
-			}
-
-			if (rec_type == JRN_CHECKPOINT) {
-				rec_off += sizeof(*rh) + rec_data_len;
-				continue;
-			}
-
-			pr_debug("briefs: replay %s record type=%u len=%u block=%llu rec=%u\n",
-				 reserve_only ? "pass1" : "pass2",
-				 rec_type, rec_data_len, cur, i);
-
-			int apply_ret = apply_record(sb, rec_type, rec_data,
-						     rec_data_len, reserve_only);
-			if (apply_ret) {
-				/* -EINVAL/-ENOENT means freed inode - skippable, don't count as error.
-				 * -EIO or other errors mean real I/O failure - should fail mount. */
-				if (apply_ret == -EINVAL || apply_ret == -ENOENT) {
-					/* Skippable - freed inode, already logged at debug level.
-					 * 392 evidence pass: unconditional — a swallowed
-					 * error here is invisible everywhere else. */
-					pr_info("briefs: replay skip type=%u block=%llu rec=%u ret=%d\n",
-						rec_type, (unsigned long long)cur, i,
-						apply_ret);
-				} else {
-					pr_err("briefs: replay FAILED for record type=%u: %d\n",
-					       rec_type, apply_ret);
-					errors++;
-				}
-			}
-			records++;
-			rec_off += sizeof(*rh) + rec_data_len;
-		}
-
+		ret = journal_apply_block(sb, bh, cur, reserve_only, &records,
+					  &errors);
 		brelse(bh);
+		if (ret)
+			return ret;
+
 		cur = briefs_journal_next_block(j, cur);
 	}
 
