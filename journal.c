@@ -3082,6 +3082,49 @@ void briefs_journal_cleanup(struct briefs_journal *j) {
 }
 
 /*
+ * journal_force_blocks_wait_unlocked - durably write the captured journal
+ * range, dropping write_lock across the wait.
+ *
+ * Returns with write_lock held on every path.  -EIO means a block could not
+ * be read or written; the caller must then leave synced_pos and the commit
+ * point where they are.
+ */
+static int journal_force_blocks_wait_unlocked(struct briefs_journal *j,
+					      u64 sync_start, u64 sync_end)
+{
+	struct briefs_meta_batch mb;
+	u64 pos;
+	bool io_err = false;
+
+	mutex_unlock(&j->write_lock);
+
+	briefs_meta_batch_init(&mb, j->vfs_sb, "journal sync block");
+	for (pos = sync_start; ; pos = briefs_journal_next_block(j, pos)) {
+		struct buffer_head *bh = sb_bread(j->vfs_sb, pos);
+
+		if (!bh) {
+			/*
+			 * A failed read leaves the block's dirty buffer
+			 * unwritten; treat it like a write failure so neither
+			 * synced_pos nor the commit point advances past it.
+			 */
+			pr_err("briefs: journal block read failed at block=%llu during sync\n",
+			       pos);
+			io_err = true;
+			break;
+		}
+		briefs_meta_batch_add(&mb, bh);
+		if (pos == sync_end)
+			break;
+	}
+	if (briefs_meta_batch_wait(&mb))
+		io_err = true;
+
+	mutex_lock(&j->write_lock);
+	return io_err ? -EIO : 0;
+}
+
+/*
  * Sync dirty journal block to disk
  * Flushes the current block, advances write_pos.
  *
@@ -3110,10 +3153,9 @@ void briefs_journal_cleanup(struct briefs_journal *j) {
  * -EEXIST, replay_inode_full overwrites, *_alloc set bitmap bits).
  */
 static int __briefs_journal_sync_locked(struct briefs_journal *j, bool checkpoint) {
-	u64 sync_start, sync_end, pos, own_next;
+	u64 sync_start, sync_end, own_next;
 	u64 own_count;
 	int ret;
-	bool io_err = false;
 
 	if (!j)
 		return 0;
@@ -3230,42 +3272,9 @@ static int __briefs_journal_sync_locked(struct briefs_journal *j, bool checkpoin
 	 * Release j->write_lock for the wait so other threads can append
 	 * records while we wait for I/O.
 	 */
-	mutex_unlock(&j->write_lock);
-
-	{
-		struct briefs_meta_batch mb;
-
-		briefs_meta_batch_init(&mb, j->vfs_sb, "journal sync block");
-		for (pos = sync_start; ; pos = briefs_journal_next_block(j, pos)) {
-			struct buffer_head *bh = sb_bread(j->vfs_sb, pos);
-
-			if (!bh) {
-				/* A failed read leaves the block's dirty
-				 * buffer unwritten; treat it like a write
-				 * failure below so neither synced_pos nor
-				 * the commit point advances past it. */
-				pr_err("briefs: journal block read failed at block=%llu during sync\n",
-				       pos);
-				io_err = true;
-				break;
-			}
-			briefs_meta_batch_add(&mb, bh);
-			if (pos == sync_end)
-				break;
-		}
-		if (briefs_meta_batch_wait(&mb))
-			io_err = true;
-	}
-
-	/* Re-acquire write_lock for the commit point and state updates. */
-	mutex_lock(&j->write_lock);
-
-	if (io_err) {
-		/* Leave synced_pos and committed_count where they are: the
-		 * blocks in our range were not proven durable, so a later
-		 * sync must re-force them before committing past them. */
-		return -EIO;
-	}
+	ret = journal_force_blocks_wait_unlocked(j, sync_start, sync_end);
+	if (ret)
+		return ret;
 
 	/*
 	 * Commit point: advance journal_log_end so crash recovery can find
