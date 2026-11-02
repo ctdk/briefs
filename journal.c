@@ -1046,10 +1046,74 @@ static int briefs_journal_retire_locked(struct briefs_journal *j,
 }
 
 /*
+ * journal_metadata_barrier_unlocked - drop write_lock, write back the
+ * journal-owned metadata (and, when @sync_alloc, the allocator bitmaps),
+ * then re-acquire write_lock.
+ *
+ * briefs_journal_flush_owned() writes each tracked block back per-buffer
+ * (loop-free, quiesce-on-EIO) instead of the coarse looping sync_blockdev()
+ * -- the targeted flush the old comment asked for, and the generic/475 fix:
+ * a deferred-dirty buffer that hits a write error is quiesced once rather
+ * than re-submitted and redirtied forever (umount hang).  It runs in two
+ * passes (mark+unpin all, then sb_bread+sync+quiesce each) so the Phase-2
+ * pin is dropped before the sync wait -- the Phase-2 delta that hangs
+ * generic/676 under the full-suite loaded-cache condition (holding the pin
+ * across the sync wait keeps the owned batch unreclaimable and
+ * pdflush-ineligible for the whole wait).
+ *
+ * @sync_alloc additionally persists the allocator bitmaps while write_lock
+ * is still released: briefs_alloc_sync() takes alloc->lock, and taking it
+ * under write_lock is the AB-BA deadlock (LOCK ORDER FIX).  The bitmaps need
+ * an explicit sync because briefs_alloc_sync() is the ONLY path that marks
+ * the bitmap buffer_heads dirty -- the alloc/free hot paths mutate only the
+ * in-memory l0/l1/l2 arrays -- so neither the owned-walk nor sync_blockdev()
+ * reaches them.  Without it, a back-pressure checkpoint mid-burst advances
+ * log_start past the JRN_TRIE_ALLOC/JRN_INODE_ALLOC records that recorded the
+ * just-allocated blocks while the on-disk bitmap still fails to mark those
+ * blocks allocated.  A crash then leaves a correct on-disk trie/inode state
+ * beside a stale bitmap; journal replay rebuilds the allocator from that
+ * stale bitmap plus the now-short live record range, treats the
+ * checkpointed-away-but-still-in-use blocks as FREE, hands one out to a
+ * replayed allocation, and briefs_trie_page_init() ZEROES an in-use trie page
+ * -> mass directory-entry loss (generic/040/041 hardlink storm; same family
+ * as the 547 #2 freed-trie-page-reuse path).
+ *
+ * Returns with write_lock held on every path.  A caller that is discarding
+ * journal records must not proceed on failure: the metadata those records
+ * reference is not durable.
+ */
+static int journal_metadata_barrier_unlocked(struct briefs_journal *j,
+					     bool sync_alloc)
+{
+	struct briefs_sb_info *bsi;
+	int ret;
+
+	mutex_unlock(&j->write_lock);
+
+	ret = briefs_journal_flush_owned(j);
+	if (ret)
+		goto out;
+
+	if (!sync_alloc)
+		goto out;
+
+	bsi = j->vfs_sb->s_fs_info;
+	if (bsi) {
+		ret = briefs_alloc_sync(&bsi->alloc);
+		if (ret)
+			goto out;
+		ret = briefs_alloc_sync(&bsi->inode_alloc);
+	}
+
+out:
+	mutex_lock(&j->write_lock);
+	return ret;
+}
+
+/*
  * Write a checkpoint
  */
 static int __briefs_journal_checkpoint_locked(struct briefs_journal *j) {
-	struct briefs_sb_info *bsi;
 	u64 retire_pos, retire_count;
 	int ret = 0;
 
@@ -1079,78 +1143,18 @@ static int __briefs_journal_checkpoint_locked(struct briefs_journal *j) {
 	briefs_stat_inc(briefs_sb(j->vfs_sb), journal_checkpoints);
 
 	/*
-	 * Flush all dirty metadata buffers (inode blocks, trie blocks) to disk
-	 * BEFORE discarding the journal records that reference them.  The records
-	 * in [journal_log_start, retire_pos) are about to be discarded by setting
-	 * log_start = log_end = retire_pos below.  briefs_write_inode() only
-	 * briefs_mark_buffer_dirty()s the inode block -- it does NOT sync it, but
-	 * the dirty block is now in the journal-owned set.
-	 *
-	 * Release j->write_lock before the flush so other threads can write
-	 * journal records while we wait for I/O.  The records being retired
-	 * below were committed and metadata-flushed by their own earlier
-	 * syncs; this flush is an extra safety barrier before discarding.
-	 *
-	 * briefs_journal_flush_owned() writes each tracked block back per-buffer
-	 * (loop-free, quiesce-on-EIO) instead of the coarse looping sync_blockdev()
-	 * -- the targeted flush the old comment asked for, and the generic/475 fix:
-	 * a deferred-dirty buffer that hits a write error is quiesced once rather
-	 * than re-submitted and redirtied forever (umount hang).  It runs in two
-	 * passes (mark+unpin all, then sb_bread+sync+quiesce each) so the Phase-2
-	 * pin is dropped before the sync wait -- the Phase-2 delta that hangs
-	 * generic/676 under the full-suite loaded-cache condition (holding the pin
-	 * across the sync wait keeps the owned batch unreclaimable and
-	 * pdflush-ineligible for the whole wait).
-	 *
-	 * We also release before briefs_alloc_sync() to avoid the AB-BA deadlock
-	 * with alloc->lock (LOCK ORDER FIX).
+	 * Flush all dirty metadata buffers to disk BEFORE discarding the journal
+	 * records that reference them: the records in [journal_log_start,
+	 * retire_pos) are about to be discarded by setting log_start = log_end =
+	 * retire_pos below.  briefs_write_inode() only briefs_mark_buffer_dirty()s
+	 * the inode block -- it does NOT sync it, but the dirty block is now in
+	 * the journal-owned set the barrier writes back.  The barrier also syncs
+	 * the allocator bitmaps and releases write_lock across the wait so other
+	 * threads can append records.
 	 */
-	mutex_unlock(&j->write_lock);
-
-	{
-		ret = briefs_journal_flush_owned(j);
-		if (ret) {
-			mutex_lock(&j->write_lock);
-			goto out;
-		}
-	}
-
-	/*
-	 * Persist the allocator bitmaps alongside the inode/trie buffers written
-	 * above.  briefs_alloc_sync() is the ONLY path that marks the bitmap
-	 * buffer_heads dirty -- the alloc/free hot paths mutate only the in-memory
-	 * l0/l1/l2 arrays and never dirty the backing buffers -- so neither the
-	 * owned-walk nor sync_blockdev() reaches them (both write only already-dirty
-	 * buffers).  Without this,
-	 * a back-pressure checkpoint mid-burst advances log_start past the
-	 * JRN_TRIE_ALLOC/JRN_INODE_ALLOC records that recorded the just-allocated
-	 * blocks while the on-disk bitmap still fails to mark those blocks
-	 * allocated.  A crash then leaves a correct on-disk trie/inode state beside
-	 * a stale bitmap; journal replay rebuilds the allocator from that stale
-	 * bitmap plus the now-short live record range, treats the
-	 * checkpointed-away-but-still-in-use blocks as FREE, hands one out to a
-	 * replayed allocation, and briefs_trie_page_init() ZEROES an in-use trie
-	 * page -> mass directory-entry loss (generic/040/041 hardlink storm; same
-	 * family as the 547 #2 freed-trie-page-reuse path).
-	 */
-	bsi = j->vfs_sb->s_fs_info;
-	if (bsi) {
-		int r2 = briefs_alloc_sync(&bsi->alloc);
-		if (r2) {
-			mutex_lock(&j->write_lock);
-			ret = r2;
-			goto out;
-		}
-		r2 = briefs_alloc_sync(&bsi->inode_alloc);
-		if (r2) {
-			mutex_lock(&j->write_lock);
-			ret = r2;
-			goto out;
-		}
-	}
-
-	/* Re-acquire j->write_lock to complete the checkpoint. */
-	mutex_lock(&j->write_lock);
+	ret = journal_metadata_barrier_unlocked(j, true);
+	if (ret)
+		goto out;
 
 	/*
 	 * Retire boundary: captured here, AFTER the write_lock-release
@@ -3368,30 +3372,15 @@ static int __briefs_journal_sync_locked(struct briefs_journal *j, bool checkpoin
 		return ret;
 
 	/*
-	 * Release j->write_lock before the slow metadata flush.  Other threads
-	 * can now write journal records while we wait for I/O.
+	 * Flush the dirty metadata buffers (inode blocks, trie pages, btree
+	 * nodes) these records reference while write_lock is released, so other
+	 * threads can append journal records during the wait.
 	 */
-	mutex_unlock(&j->write_lock);
-
-	/*
-	 * Flush all dirty metadata buffers (inode blocks, trie pages, btree
-	 * nodes) to disk.  These were dirtied (and tracked in the journal-owned
-	 * set) by the operations whose journal records we just committed.
-	 * briefs_journal_flush_owned() writes each one back per-buffer, loop-free
-	 * with quiesce-on-EIO -- the targeted flush the old sync_blockdev() comment
-	 * asked for, and the generic/475 umount-redirty-EIO fix.
-	 */
-	{
-		int err = briefs_journal_flush_owned(j);
-		if (err) {
-			pr_err("briefs: fsync metadata buffer write-out failed: %d\n", err);
-			mutex_lock(&j->write_lock);
-			return err;
-		}
+	ret = journal_metadata_barrier_unlocked(j, false);
+	if (ret) {
+		pr_err("briefs: fsync metadata buffer write-out failed: %d\n", ret);
+		return ret;
 	}
-
-	/* Re-acquire write_lock for state updates and checkpoint. */
-	mutex_lock(&j->write_lock);
 
 	/*
 	 * Advance synced_pos to the first block this sync did NOT force.
