@@ -577,6 +577,141 @@ static int xattr_add_cont_block(struct xattr_block_desc ***blocks, u32 *nblocks,
 	return 0;
 }
 
+/*
+ * Serialize one chain descriptor into its preallocated block buffer and link
+ * it to @next_abs (0 for the chain tail).
+ */
+static void xattr_emit_block(struct xattr_block_desc *d, struct xattr_kv *kvs,
+			     struct buffer_head *bh, u64 next_abs)
+{
+	struct briefs_xattr_header *hdr = (struct briefs_xattr_header *)bh->b_data;
+	u32 used;
+
+	hdr->magic = cpu_to_le32(BRIEFS_XATTR_MAGIC);
+	hdr->version = cpu_to_le32(BRIEFS_XATTR_VERSION);
+	hdr->next_block = cpu_to_le64(next_abs);
+	hdr->reserved = 0;
+
+	if (d->cont) {
+		u32 kv_idx = d->c.kv_idx;
+		u32 off = d->c.value_off;
+		u32 frag = d->c.frag_len;
+
+		hdr->flags = cpu_to_le32(BRIEFS_XATTR_FLAG_CONT);
+		hdr->entry_count = 0;
+		used = sizeof(*hdr) + frag;
+		if (frag)
+			memcpy(bh->b_data + sizeof(*hdr),
+			       kvs[kv_idx].value + off, frag);
+	} else {
+		struct briefs_xattr_entry *entries;
+		u32 off;
+		u32 j;
+
+		hdr->flags = 0;
+		hdr->entry_count = cpu_to_le32(d->e.n);
+		entries = (struct briefs_xattr_entry *)(bh->b_data + sizeof(*hdr));
+		off = sizeof(*hdr) + d->e.n * sizeof(*entries);
+		for (j = 0; j < d->e.n; j++) {
+			u32 kv_idx = d->e.kv[j];
+			u32 inline_len = d->e.inline_len[j];
+			struct xattr_kv *kv = &kvs[kv_idx];
+
+			entries[j].name_len = cpu_to_le16(kv->name_len);
+			entries[j].value_len = cpu_to_le16(kv->value_len);
+			entries[j].name_offset = cpu_to_le16(off);
+			memcpy(bh->b_data + off, kv->name, kv->name_len);
+			off += ALIGN(kv->name_len, 4);
+			if (kv->value_len == 0) {
+				entries[j].value_offset = 0;
+			} else if (inline_len == 0) {
+				/* Sentinel: the whole value lives in the
+				 * continuation block(s).
+				 */
+				entries[j].value_offset = 0;
+			} else {
+				entries[j].value_offset = cpu_to_le16(off);
+				memcpy(bh->b_data + off, kv->value, inline_len);
+				off += ALIGN(inline_len, 4);
+			}
+		}
+		used = off;
+	}
+	hdr->used_size = cpu_to_le32(used);
+	memset(bh->b_data + used, 0, BRIEFS_BLOCK_SIZE - used);
+	*xattr_crc_slot(bh->b_data) =
+		cpu_to_le64(briefs_chain_checksum(bh->b_data));
+}
+
+/*
+ * Make the chain durable before publishing the inode pointer.  Each bh was
+ * born pinned by briefs_get_zero_block(); writing it here (mark + sync) puts
+ * the on-disk chain ahead of the inode pointer.  The pin survives and
+ * briefs_journal_flush_owned() brelse()s it at the next checkpoint.
+ */
+static int xattr_sync_chain(struct super_block *sb, struct buffer_head **bhs,
+			    u32 nblocks)
+{
+	u32 i;
+
+	for (i = 0; i < nblocks; i++)
+		if (briefs_sync_write_buffer(bhs[i], sb, "xattr chain sync"))
+			return -EIO;
+	return 0;
+}
+
+/* Log the content of every block before the inode pointer. */
+static int xattr_journal_chain(struct briefs_journal *j, u64 ino,
+			       struct buffer_head **bhs, const u64 *abs_blocks,
+			       u32 nblocks)
+{
+	u32 i;
+
+	if (!j || j->in_replay)
+		return 0;
+	for (i = 0; i < nblocks; i++) {
+		struct briefs_xattr_header *hdr =
+			(struct briefs_xattr_header *)bhs[i]->b_data;
+		int err;
+
+		err = briefs_journal_xattr_data(j, ino, abs_blocks[i],
+						le32_to_cpu(hdr->used_size),
+						bhs[i]->b_data);
+		if (err)
+			return err;
+	}
+	return 0;
+}
+
+/* Drop the chain's buffer references; @quench clears dirty state first so a
+ * failed chain cannot be written back.
+ */
+static void xattr_drop_bhs(struct buffer_head **bhs, u32 nblocks, bool quench)
+{
+	u32 i;
+
+	if (!bhs)
+		return;
+	for (i = 0; i < nblocks; i++) {
+		if (!bhs[i])
+			continue;
+		if (quench)
+			clear_buffer_dirty(bhs[i]);
+		brelse(bhs[i]);
+		bhs[i] = NULL;
+	}
+}
+
+static void xattr_free_blocks(struct briefs_alloc *alloc, u64 *rel_blocks,
+			      u32 nblocks)
+{
+	u32 i;
+
+	for (i = 0; i < nblocks; i++)
+		if (rel_blocks[i] != 0)
+			briefs_free_block(alloc, rel_blocks[i]);
+}
+
 /* A loaded xattr chain: buffer_heads for every block, in order. */
 struct xattr_chain {
 	struct buffer_head **bhs;
@@ -958,7 +1093,7 @@ int briefs_xattr_set(struct inode *inode, const char *name,
 	bool found = false;
 	bool dirtied = false;
 	u64 old_head;
-	u32 i, j;
+	u32 i;
 	int ret = 0;
 
 	if (!name)
@@ -1088,92 +1223,18 @@ int briefs_xattr_set(struct inode *inode, const char *name,
 	}
 
 	/* Serialize each descriptor into its buffer and link the chain. */
-	for (i = 0; i < nblocks; i++) {
-		struct xattr_block_desc *d = descs[i];
-		struct buffer_head *bh = bhs[i];
-		struct briefs_xattr_header *hdr = (struct briefs_xattr_header *)bh->b_data;
-		u32 used;
+	for (i = 0; i < nblocks; i++)
+		xattr_emit_block(descs[i], kvs, bhs[i],
+				 i + 1 < nblocks ? abs_blocks[i + 1] : 0);
 
-		hdr->magic = cpu_to_le32(BRIEFS_XATTR_MAGIC);
-		hdr->version = cpu_to_le32(BRIEFS_XATTR_VERSION);
-		hdr->next_block = cpu_to_le64(i + 1 < nblocks ? abs_blocks[i + 1] : 0);
-		hdr->reserved = 0;
+	ret = xattr_sync_chain(sb, bhs, nblocks);
+	if (ret)
+		goto out_chain;
 
-		if (d->cont) {
-			u32 kv_idx = d->c.kv_idx;
-			u32 off = d->c.value_off;
-			u32 frag = d->c.frag_len;
-
-			hdr->flags = cpu_to_le32(BRIEFS_XATTR_FLAG_CONT);
-			hdr->entry_count = 0;
-			used = sizeof(*hdr) + frag;
-			if (frag)
-				memcpy(bh->b_data + sizeof(*hdr),
-				       kvs[kv_idx].value + off, frag);
-		} else {
-			struct briefs_xattr_entry *entries;
-			u32 off;
-
-			hdr->flags = 0;
-			hdr->entry_count = cpu_to_le32(d->e.n);
-			entries = (struct briefs_xattr_entry *)(bh->b_data + sizeof(*hdr));
-			off = sizeof(*hdr) + d->e.n * sizeof(*entries);
-			for (j = 0; j < d->e.n; j++) {
-				u32 kv_idx = d->e.kv[j];
-				u32 inline_len = d->e.inline_len[j];
-				struct xattr_kv *kv = &kvs[kv_idx];
-
-				entries[j].name_len = cpu_to_le16(kv->name_len);
-				entries[j].value_len = cpu_to_le16(kv->value_len);
-				entries[j].name_offset = cpu_to_le16(off);
-				memcpy(bh->b_data + off, kv->name, kv->name_len);
-				off += ALIGN(kv->name_len, 4);
-				if (kv->value_len == 0) {
-					entries[j].value_offset = 0;
-				} else if (inline_len == 0) {
-					/* Sentinel: the whole value lives in the
-					 * continuation block(s).
-					 */
-					entries[j].value_offset = 0;
-				} else {
-					entries[j].value_offset = cpu_to_le16(off);
-					memcpy(bh->b_data + off, kv->value, inline_len);
-					off += ALIGN(inline_len, 4);
-				}
-			}
-			used = off;
-		}
-		hdr->used_size = cpu_to_le32(used);
-		memset(bh->b_data + used, 0, BRIEFS_BLOCK_SIZE - used);
-		*xattr_crc_slot(bh->b_data) =
-			cpu_to_le64(briefs_chain_checksum(bh->b_data));
-	}
-
-	/* Make the chain durable before publishing the inode pointer.  Each
-	 * bhs[i] was born pinned by briefs_get_zero_block() above; write it
-	 * through here (mark + sync) so the on-disk chain precedes the inode
-	 * pointer.  The pin survives and briefs_journal_flush_owned() brelse()s
-	 * it at the next checkpoint. */
-	for (i = 0; i < nblocks; i++) {
-		if (briefs_sync_write_buffer(bhs[i], sb, "xattr chain sync")) {
-			ret = -EIO;
-			goto out_chain;
-		}
-	}
-
-	/* Log the content of every block before the inode pointer. */
-	if (bsi->journal && !bsi->journal->in_replay) {
-		for (i = 0; i < nblocks; i++) {
-			u32 used = le32_to_cpu(
-				((struct briefs_xattr_header *)bhs[i]->b_data)->used_size);
-
-			ret = briefs_journal_xattr_data(bsi->journal, inode->i_ino,
-							abs_blocks[i], used,
-							bhs[i]->b_data);
-			if (ret)
-				goto out_chain;
-		}
-	}
+	ret = xattr_journal_chain(bsi->journal, inode->i_ino, bhs, abs_blocks,
+				  nblocks);
+	if (ret)
+		goto out_chain;
 
 	/* Publish the new xattr head and size, then persist + journal the inode. */
 	binfo->disk_inode.xattr_offset = abs_blocks[0];
@@ -1185,10 +1246,7 @@ int briefs_xattr_set(struct inode *inode, const char *name,
 		briefs_journal_current_inode(bsi->journal, inode);
 
 	/* Drop buffer references now that the chain is published. */
-	for (i = 0; i < nblocks; i++) {
-		brelse(bhs[i]);
-		bhs[i] = NULL;
-	}
+	xattr_drop_bhs(bhs, nblocks, false);
 
 	/* Free the old chain (inode pointer already points at the new head). */
 	if (old_head != 0)
@@ -1201,18 +1259,8 @@ out_chain:
 		/* Failure path: free any newly allocated blocks and quench their
 		 * dirty buffers so stale xattr content cannot be written back.
 		 */
-		for (i = 0; i < nblocks; i++) {
-			if (rel_blocks[i] != 0)
-				briefs_free_block(&bsi->alloc, rel_blocks[i]);
-		}
-		if (bhs) {
-			for (i = 0; i < nblocks; i++) {
-				if (bhs[i]) {
-					clear_buffer_dirty(bhs[i]);
-					brelse(bhs[i]);
-				}
-			}
-		}
+		xattr_free_blocks(&bsi->alloc, rel_blocks, nblocks);
+		xattr_drop_bhs(bhs, nblocks, true);
 	}
 	kfree(rel_blocks);
 	kfree(abs_blocks);
