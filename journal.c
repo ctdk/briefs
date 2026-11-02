@@ -2085,140 +2085,149 @@ static int replay_xattr_data(struct super_block *sb, struct jrn_xattr_data *rec)
 	return 0;
 }
 
+static int replay_inode_alloc(struct super_block *sb,
+			      struct jrn_inode_alloc *rec)
+{
+	struct briefs_sb_info *bsi = sb->s_fs_info;
+	u64 inum = le64_to_cpu(rec->ino);
+
+	if (inum > 0)
+		briefs_reserve_block(&bsi->inode_alloc, inum - 1);
+	return 0;
+}
+
+static int replay_inode_free(struct super_block *sb,
+			     struct jrn_inode_free *rec)
+{
+	struct briefs_sb_info *bsi = sb->s_fs_info;
+	u64 inum = le64_to_cpu(rec->ino);
+
+	if (inum > 0)
+		briefs_free_block(&bsi->inode_alloc, inum - 1);
+	return 0;
+}
+
+/*
+ * Pass-1 records the inode's xattr_offset (last-wins) so pass-2's
+ * replay_xattr_data() can skip stale content records for freed xattr blocks
+ * (generic/547 deferred-free/reuse family).  Pass-2 applies the full inode
+ * snapshot.
+ */
+static int replay_inode_full_pass(struct super_block *sb,
+				  struct jrn_inode_full *rec,
+				  bool reserve_only)
+{
+	struct briefs_sb_info *bsi = sb->s_fs_info;
+	u64 ino = le64_to_cpu(rec->ino);
+	const struct briefs_disk_inode *di =
+		(const struct briefs_disk_inode *)rec->inode_data;
+	u64 xo = le64_to_cpu(di->xattr_offset);
+	int ret;
+
+	if (!reserve_only)
+		return replay_inode_full(sb, rec);
+
+	if (!bsi->journal)
+		return 0;
+
+	replay_xattr_final_set(bsi->journal, ino, xo);
+	/*
+	 * Collect the snapshot's dir_trie_root so the pass boundary can mark its
+	 * trie's blocks as off-limits for pool reuse (see replay_trie_excluded).
+	 * Dedup by root ref: drain batches repeat a directory's snapshot many
+	 * times over a window.
+	 */
+	ret = replay_trie_root_add(bsi->journal, le64_to_cpu(di->dir_trie_root));
+	/*
+	 * The pin map is last-wins per ino and records NULL finals too: an
+	 * emptied directory pins NULL, and adopting its earlier root would aim
+	 * the rebuilt trie at a stale page.
+	 */
+	if (!ret)
+		ret = replay_pin_set(bsi->journal, ino,
+				     le64_to_cpu(di->dir_trie_root));
+	return ret;
+}
+
+/*
+ * Pass-1 reserves the xattr block (idempotent) so a later extent-alloc or trie
+ * re-derivation can't reuse it while it is still referenced.  It also records
+ * the block's next_block link so the live-chain set can be built before
+ * pass-2.  Pass-2 restores the block content only when the owning inode's
+ * final chain still contains it; otherwise the block was freed
+ * (JRN_EXTENT_FREE) and may be reused, and restoring the stale content would
+ * clobber the new owner (generic/547 deferred-free/reuse family).
+ */
+static int replay_xattr_data_pass(struct super_block *sb,
+				  struct jrn_xattr_data *rec,
+				  bool reserve_only)
+{
+	struct briefs_sb_info *bsi = sb->s_fs_info;
+	u64 phys = le64_to_cpu(rec->phys_block);
+	u32 used = le32_to_cpu(rec->used_size);
+	int ret = 0;
+
+	if (!reserve_only)
+		return replay_xattr_data(sb, rec);
+
+	if (phys != 0) {
+		briefs_reserve_block(&bsi->alloc, abs_to_data(bsi->sb, phys));
+		if (bsi->journal)
+			ret = replay_xattr_next_set(bsi->journal, phys,
+						    xattr_rec_next_block(rec->data,
+									 used));
+	}
+	return ret;
+}
+
 /*
  * Mount/recovery: replay journal from last checkpoint.
  *
  * Apply one journal record.
  *
- * In the reservation pre-scan (reserve_only=true) only the block/inode
- * allocator ALLOC/FREE records are applied (they reserve or free blocks and
- * are idempotent).  The write/re-derive handlers (DIR_UPDATE, INODE_FULL,
- * INODE_UPDATE, SYMLINK_DATA) are skipped, so the pre-scan touches no on-disk
- * metadata and allocates nothing.  In the apply pass (reserve_only=false) every
- * record is applied as before.
+ * Pass-1 (reserve_only) only performs work that is safe before re-derivation
+ * and never writes metadata: it reserves or frees allocator bits
+ * (INODE_ALLOC/FREE, EXTENT_ALLOC/FREE, TRIE_ALLOC, XATTR_DATA's block) and
+ * gathers pass-2 bookkeeping (INODE_FULL's final xattr chain tail, trie roots
+ * and pins; XATTR_DATA's next-block links).  Pass-2 applies the metadata
+ * writes (DIR_UPDATE, INODE_UPDATE, INODE_FULL, SYMLINK_DATA, XATTR_DATA).
  */
 static int apply_record(struct super_block *sb, u32 rec_type, void *rec_data,
 			u32 rec_data_len, bool reserve_only)
 {
-	struct briefs_sb_info *bsi = sb->s_fs_info;
-	int ret = 0;
-
 	switch (rec_type) {
 	case JRN_DIR_UPDATE:
-		if (!reserve_only)
-			ret = replay_dir_update(sb, rec_data);
-		break;
-	case JRN_INODE_ALLOC: {
-		struct jrn_inode_alloc *ia = rec_data;
-		u64 inum = le64_to_cpu(ia->ino);
-		if (inum > 0)
-			briefs_reserve_block(&bsi->inode_alloc, inum - 1);
-		break;
-	}
-	case JRN_INODE_FREE: {
-		struct jrn_inode_free *ifree = rec_data;
-		u64 inum = le64_to_cpu(ifree->ino);
-		if (inum > 0)
-			briefs_free_block(&bsi->inode_alloc, inum - 1);
-		break;
-	}
+		return reserve_only ? 0 : replay_dir_update(sb, rec_data);
+	case JRN_INODE_ALLOC:
+		return replay_inode_alloc(sb, rec_data);
+	case JRN_INODE_FREE:
+		return replay_inode_free(sb, rec_data);
 	case JRN_INODE_UPDATE:
-		if (!reserve_only)
-			ret = replay_inode_update(sb, rec_data, rec_data_len);
-		break;
+		return reserve_only ? 0 :
+		       replay_inode_update(sb, rec_data, rec_data_len);
 	case JRN_EXTENT_ALLOC:
 		/* reserves data blocks only; safe and idempotent in both passes */
-		ret = replay_extent_alloc(sb, rec_data);
-		break;
+		return replay_extent_alloc(sb, rec_data);
 	case JRN_EXTENT_FREE:
 		/* frees data blocks only; safe and idempotent in both passes */
-		ret = replay_extent_free(sb, rec_data);
-		break;
+		return replay_extent_free(sb, rec_data);
 	case JRN_TRIE_ALLOC:
 		/* reserves/frees the trie page block only; safe in both passes.
-		 * Pass the reserve_only flag so pass-1 also collects the block
-		 * into the replay FIFO (pass-2 re-reserves idempotently).
+		 * The reserve_only flag also collects the block into the replay
+		 * FIFO in pass 1 (pass 2 re-reserves idempotently).
 		 */
-		ret = replay_trie_alloc(sb, rec_data, reserve_only);
-		break;
-	case JRN_INODE_FULL: {
-		/*
-		 * Pass-1 records the inode's xattr_offset (last-wins) so pass-2's
-		 * replay_xattr_data() can skip stale content records for freed
-		 * xattr blocks (generic/547 deferred-free/reuse family).  Pass-2
-		 * applies the full inode snapshot as before.
-		 */
-		struct jrn_inode_full *ifull = rec_data;
-		u64 ino = le64_to_cpu(ifull->ino);
-		const struct briefs_disk_inode *di =
-			(const struct briefs_disk_inode *)ifull->inode_data;
-		u64 xo = le64_to_cpu(di->xattr_offset);
-
-		if (reserve_only) {
-			if (bsi->journal) {
-				replay_xattr_final_set(bsi->journal, ino, xo);
-				/*
-				 * Collect the snapshot's dir_trie_root so the
-				 * pass boundary can mark its trie's blocks as
-				 * off-limits for pool reuse (see
-				 * replay_trie_excluded).  Dedup by root ref:
-				 * drain batches repeat a directory's snapshot
-				 * many times over a window.
-				 */
-				ret = replay_trie_root_add(bsi->journal,
-							   le64_to_cpu(di->dir_trie_root));
-				/*
-				 * The pin map is last-wins per ino and records
-				 * NULL finals too: an emptied directory pins
-				 * NULL, and adopting its earlier root would
-				 * aim the rebuilt trie at a stale page.
-				 */
-				if (!ret)
-					ret = replay_pin_set(bsi->journal, ino,
-							     le64_to_cpu(di->dir_trie_root));
-			}
-		} else {
-			ret = replay_inode_full(sb, rec_data);
-		}
-		break;
-	}
+		return replay_trie_alloc(sb, rec_data, reserve_only);
+	case JRN_INODE_FULL:
+		return replay_inode_full_pass(sb, rec_data, reserve_only);
 	case JRN_SYMLINK_DATA:
-		if (!reserve_only)
-			ret = replay_symlink_data(sb, rec_data);
-		break;
-	case JRN_XATTR_DATA: {
-		/*
-		 * Pass-1 reserves the xattr block (idempotent) so a later
-		 * extent-alloc or trie re-derivation can't reuse it while it is
-		 * still referenced.  It also records the block's next_block link so
-		 * the live-chain set can be built before pass-2.  Pass-2 restores
-		 * the block content only when the owning inode's final chain still
-		 * contains it; otherwise the block was freed (JRN_EXTENT_FREE) and
-		 * may be reused, and restoring the stale content would clobber the
-		 * new owner (generic/547 deferred-free/reuse family).
-		 */
-		struct jrn_xattr_data *xd = rec_data;
-		u64 phys = le64_to_cpu(xd->phys_block);
-		u32 used = le32_to_cpu(xd->used_size);
-
-		if (reserve_only && phys != 0) {
-			u64 rel = abs_to_data(bsi->sb, phys);
-
-			briefs_reserve_block(&bsi->alloc, rel);
-			if (bsi->journal)
-				ret = replay_xattr_next_set(bsi->journal, phys,
-							    xattr_rec_next_block(xd->data,
-										 used));
-		}
-		if (!reserve_only)
-			ret = replay_xattr_data(sb, xd);
-		break;
-	}
+		return reserve_only ? 0 : replay_symlink_data(sb, rec_data);
+	case JRN_XATTR_DATA:
+		return replay_xattr_data_pass(sb, rec_data, reserve_only);
 	default:
-		pr_debug("briefs: replay skipping unhandled record type=%u\n", rec_type);
-		break;
+		pr_debug("briefs: replay skipping unhandled record type=%u\n",
+			 rec_type);
+		return 0;
 	}
-	return ret;
 }
 
 /*
