@@ -709,6 +709,8 @@ static void xattr_free_blocks(struct briefs_alloc *alloc, u64 *rel_blocks,
 {
 	u32 i;
 
+	if (!rel_blocks)
+		return;
 	for (i = 0; i < nblocks; i++)
 		if (rel_blocks[i] != 0)
 			briefs_free_block(alloc, rel_blocks[i]);
@@ -1201,9 +1203,9 @@ int briefs_xattr_set(struct inode *inode, const char *name,
 	if (ret)
 		goto out;
 
-	rel_blocks = kmalloc_array(nblocks, sizeof(*rel_blocks), GFP_KERNEL);
-	abs_blocks = kmalloc_array(nblocks, sizeof(*abs_blocks), GFP_KERNEL);
-	bhs = kmalloc_array(nblocks, sizeof(*bhs), GFP_KERNEL);
+	rel_blocks = kcalloc(nblocks, sizeof(*rel_blocks), GFP_KERNEL);
+	abs_blocks = kcalloc(nblocks, sizeof(*abs_blocks), GFP_KERNEL);
+	bhs = kcalloc(nblocks, sizeof(*bhs), GFP_KERNEL);
 	if (!rel_blocks || !abs_blocks || !bhs) {
 		ret = -ENOMEM;
 		goto out_chain;
