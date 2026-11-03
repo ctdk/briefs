@@ -567,8 +567,10 @@ static void briefs_unwind_new_entry(struct inode *dir, struct dentry *new_dentry
 	briefs_remove_dir_entry(dir, new_dentry->d_name.name,
 				new_dentry->d_name.len);
 	briefs_journal_dir_del(bsi->journal, dir->i_ino, new_dentry);
-	briefs_persist_disk_inode(dir->i_sb, inode->i_ino,
-				  &binfo->disk_inode, false);
+	if (briefs_persist_disk_inode(dir->i_sb, inode->i_ino,
+				      &binfo->disk_inode, false))
+		pr_warn_ratelimited("briefs: inode %lu persist failed\n",
+				    (unsigned long)inode->i_ino);
 }
 
 /*
@@ -798,8 +800,10 @@ restore_nlink:
 		set_nlink(inode, old_inode_nlink);
 	}
 	binfo->disk_inode.nlinks = inode->i_nlink;
-	briefs_persist_disk_inode(inode->i_sb, inode->i_ino,
-				  &binfo->disk_inode, false);
+	if (briefs_persist_disk_inode(inode->i_sb, inode->i_ino,
+				      &binfo->disk_inode, false))
+		pr_warn_ratelimited("briefs: inode %lu persist failed\n",
+				    (unsigned long)inode->i_ino);
 
 restore_entry:
 	/* Restore the directory entry and emit a compensating journal record. */
@@ -1162,8 +1166,10 @@ static void briefs_rename_restore_parent(struct inode *old_dir,
 	set_nlink(old_dir, old_olddir_nlink);
 	set_nlink(new_dir, old_newdir_nlink);
 	moved_binfo->disk_inode.parent_inode = old_parent_ino;
-	briefs_persist_disk_inode(inode->i_sb, inode->i_ino,
-				  &moved_binfo->disk_inode, false);
+	if (briefs_persist_disk_inode(inode->i_sb, inode->i_ino,
+				      &moved_binfo->disk_inode, false))
+		pr_warn_ratelimited("briefs: inode %lu persist failed\n",
+				    (unsigned long)inode->i_ino);
 	briefs_journal_inode_update(bsi->journal, old_dir);
 	briefs_journal_inode_update(bsi->journal, new_dir);
 	briefs_journal_inode_update(bsi->journal, inode);
