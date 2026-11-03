@@ -976,8 +976,10 @@ static void briefs_xattr_free_block_locked(struct inode *inode)
 	binfo->disk_inode.xattr_offset = 0;
 	binfo->disk_inode.xattr_size = 0;
 	briefs_sync_inode_times(inode, &binfo->disk_inode);
-	briefs_persist_disk_inode(inode->i_sb, inode->i_ino,
-				  &binfo->disk_inode, false);
+	if (briefs_persist_disk_inode(inode->i_sb, inode->i_ino,
+				      &binfo->disk_inode, false))
+		pr_warn_ratelimited("briefs: inode %lu persist failed\n",
+				    (unsigned long)inode->i_ino);
 	if (bsi->journal && !bsi->journal->in_replay)
 		briefs_journal_current_inode(bsi->journal, inode);
 
@@ -1241,7 +1243,9 @@ int briefs_xattr_set(struct inode *inode, const char *name,
 	binfo->disk_inode.xattr_size =
 		le32_to_cpu(((struct briefs_xattr_header *)bhs[0]->b_data)->used_size);
 	briefs_touch_inode(inode, &binfo->disk_inode, false);
-	briefs_persist_disk_inode(sb, inode->i_ino, &binfo->disk_inode, false);
+	if (briefs_persist_disk_inode(sb, inode->i_ino, &binfo->disk_inode, false))
+		pr_warn_ratelimited("briefs: inode %lu persist failed\n",
+				    (unsigned long)inode->i_ino);
 	if (bsi->journal && !bsi->journal->in_replay)
 		briefs_journal_current_inode(bsi->journal, inode);
 
