@@ -22,10 +22,12 @@
  * which the VFS does not protect with i_rwsem.
  *
  * LOCK ORDER NOTE: This code takes xattr_sem BEFORE alloc->lock when
- * allocating/freeing xattr blocks. This inverts the documented lock order
+ * allocating/freeing xattr blocks.  This inverts the documented lock order
  * (alloc->lock -> xattr_sem) but is safe because no other code path takes
- * alloc->lock then xattr_sem. TODO: refactor to allocate blocks before
- * taking xattr_sem for proper lock ordering.
+ * alloc->lock and then xattr_sem.  Accepted for now: the chain shape (and
+ * its block count) is only known after the existing entries are loaded under
+ * xattr_sem, so allocating before the sem would need a speculative
+ * reservation.  A dedicated xattr rewrite is a round-5 candidate.
  */
 
 #include <linux/kernel.h>

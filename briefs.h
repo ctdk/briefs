@@ -62,9 +62,13 @@
  *   - The xattr chain must be modified atomically under xattr_sem
  *   - Block allocation is needed to build the new chain
  *   - No other code path takes alloc->lock then xattr_sem
- *   This is safe as long as no other code acquires xattr_sem then
- *   waits for alloc->lock while holding another lock in the chain.
- *   TODO: refactor xattr to allocate blocks before taking xattr_sem.
+ *   This is safe because no other code path acquires alloc->lock and
+ *   then waits for xattr_sem: the allocator never calls into xattr.
+ *   Accepted rather than refactored (round 5 candidate): the new
+ *   chain's shape, and therefore its block count, is only known after
+ *   the existing entries are loaded under xattr_sem, so hoisting the
+ *   allocation would need a speculative reservation that is itself an
+ *   alloc->lock acquisition.
  *
  * When writing new code that takes multiple locks, verify the order matches
  * the above. When in doubt, hold locks for the shortest time possible and
