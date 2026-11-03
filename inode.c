@@ -557,10 +557,8 @@ int briefs_update_parent_dir(struct inode *dir, struct briefs_sb_info *bsi,
 		struct timespec64 now;
 
 		now = current_time(dir);
-		dir->i_mtime_sec = now.tv_sec;
-		dir->i_mtime_nsec = now.tv_nsec;
-		dir->i_ctime_sec = now.tv_sec;
-		dir->i_ctime_nsec = now.tv_nsec;
+		inode_set_mtime_to_ts(dir, now);
+		inode_set_ctime_to_ts(dir, now);
 		briefs_sync_inode_times(dir, &pbinfo->disk_inode);
 	}
 
@@ -647,8 +645,9 @@ struct inode *briefs_new_inode(struct mnt_idmap *idmap, struct inode *dir,
 	set_nlink(inode, is_dir ? 2 : 1);
 
 	now = current_time(inode);
-	inode->i_atime_sec = inode->i_mtime_sec = inode->i_ctime_sec = now.tv_sec;
-	inode->i_atime_nsec = inode->i_mtime_nsec = inode->i_ctime_nsec = now.tv_nsec;
+	inode_set_atime_to_ts(inode, now);
+	inode_set_mtime_to_ts(inode, now);
+	inode_set_ctime_to_ts(inode, now);
 
 	/* Inherit parent flags that traditionally propagate to children. */
 	if (dir) {

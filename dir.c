@@ -948,8 +948,7 @@ static int briefs_rename_exchange(struct inode *old_dir, struct dentry *old_dent
 
 	/* ctime on both moved inodes; mtime/ctime on both parent dirs. */
 	now = current_time(old_inode);
-	old_inode->i_ctime_sec = now.tv_sec;
-	old_inode->i_ctime_nsec = now.tv_nsec;
+	inode_set_ctime_to_ts(old_inode, now);
 	briefs_sync_inode_times(old_inode, &old_binfo->disk_inode);
 	ret = briefs_persist_disk_inode(old_inode->i_sb, old_inode->i_ino,
 					&old_binfo->disk_inode, false);
@@ -958,8 +957,7 @@ static int briefs_rename_exchange(struct inode *old_dir, struct dentry *old_dent
 	mark_inode_dirty(old_inode);
 
 	now = current_time(new_inode);
-	new_inode->i_ctime_sec = now.tv_sec;
-	new_inode->i_ctime_nsec = now.tv_nsec;
+	inode_set_ctime_to_ts(new_inode, now);
 	briefs_sync_inode_times(new_inode, &new_binfo->disk_inode);
 	ret = briefs_persist_disk_inode(new_inode->i_sb, new_inode->i_ino,
 					&new_binfo->disk_inode, false);
