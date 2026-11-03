@@ -591,3 +591,75 @@ ld_shape:     7.057 s  70.9 MiB/s  (500 files)
 ld_readback:  0.236 s  2118.6 MiB/s
 
 == done 2026-11-01T21:04:13Z
+== briefs perf-write: device /dev/vdc1, 10240 MiB
+### briefs (device /dev/vdc1, 10240 MiB, 2026-11-03T03:36:19Z)
+--- stats after mount
+data_alloc_calls=0
+data_free_calls=0
+inode_alloc_calls=0
+inode_free_calls=0
+journal_records=0
+journal_checkpoints=0
+journal_replay_records=0
+btree_splits=0
+btree_extents_added=0
+btree_extents_freed=0
+dir_adds=0
+dir_dels=0
+truncate_calls=0
+fallocate_calls=0
+punch_holes=0
+verify_full=0
+verify_skip=0
+seq_buffered: 11.632 s  880.3 MiB/s
+--- stats after seq_buffered (delta from mount)
+> data_alloc_calls=10241
+> inode_alloc_calls=1
+> journal_records=10245
+> journal_checkpoints=3
+> btree_extents_added=10240
+> dir_adds=1
+seq_fsync:    146.856 s  69.7 MiB/s
+--- stats after seq_fsync (delta)
+> data_alloc_calls=20482
+> data_free_calls=3
+> inode_alloc_calls=2
+> inode_free_calls=1
+> journal_records=30736
+> journal_checkpoints=169
+> btree_extents_added=20480
+> dir_adds=2
+> dir_dels=1
+seq_osync:    145.326 s  70.5 MiB/s
+--- stats after seq_osync (delta)
+> data_alloc_calls=30723
+> data_free_calls=5
+> inode_alloc_calls=3
+> inode_free_calls=2
+> journal_records=51226
+> journal_checkpoints=334
+> btree_extents_added=30720
+> dir_adds=3
+> dir_dels=2
+ld_shape:     7.429 s  67.3 MiB/s  (500 files)
+--- stats after ld_shape (delta)
+> data_alloc_calls=31231
+> data_free_calls=7
+> inode_alloc_calls=503
+> inode_free_calls=3
+> journal_records=53740
+> journal_checkpoints=342
+> btree_extents_added=31220
+> dir_adds=503
+> dir_dels=3
+ld_readback:  0.396 s  1262.6 MiB/s
+--- stats after ld_readback (delta)
+
+### ext4 (device /dev/vdc1, 10240 MiB, 2026-11-03T03:41:33Z)
+seq_buffered: 22.808 s  449.0 MiB/s
+seq_fsync:    146.451 s  69.9 MiB/s
+seq_osync:    147.157 s  69.6 MiB/s
+ld_shape:     7.608 s  65.7 MiB/s  (500 files)
+ld_readback:  0.393 s  1272.3 MiB/s
+
+== done 2026-11-03T03:46:59Z

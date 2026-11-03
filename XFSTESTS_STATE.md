@@ -5,7 +5,27 @@ measured by fresh full-suite and targeted runs on the VM.
 
 ## Overview
 
-**Current state (2026-10-27, `master` at `d3f73e3`, merged and
+**Current state (2026-11-03, branch `refactor-round-4` at `db04712`,
+unpushed):** the round-4 refactor (the 52-step staged plan) is
+complete and gated on `7.3.0-rc4-lockdep+`.  Every step passed the
+138-check integration suite and its targeted xfstests; the closing
+full suite is **449 PASS / 3 FAIL / 339 NR / 2 SK / 0 HANG**.  The
+three FAILs are all known: `311` (accepted), `455` (the ~1-in-5
+log-writes mark mismatch — `mark7` this time, no splats, PASS solo on
+rerun) and `753` (dmesg-only: the known `mark_buffer_dirty` dm-error
+WARN plus a `MAX_LOCKDEP_CHAINS` exhaustion message after 14 h of VM
+uptime; PASS solo on rerun).  Crash battery 30/30; the xattr sysrq-b
+crash test passed 3/3 on a real reboot; the stress trio is clean (the
+scripts' dmesg check was ignoring the benign `errors=0` replay line —
+fixed).  Perf checkpoint cadence is identical to the recorded baseline
+(3/166/165/8); fsync/osync/ld_shape/readback are at ext4 parity
+in-run (0.99x-1.02x) and buffered is ~2x.  The 048/049 durability bug
+found during the refactor is fixed on the branch (`fecb063`).  The
+build matrix's 6.16-7.1 targets no longer resolve (trixie-backports
+now ships only 7.2.x): 6.12 and master PASS, and the same tree
+compiles clean against the 7.2.9 headers.
+
+**Prior state (2026-10-27, `master` at `d3f73e3`, merged and
 pushed):** full-suite proof of the MERGED tree is complete on BOTH
 kernel generations.  The branch history since the 10-05 gate was a
 three-bug saga that started when the 10-13 closing gate of the
