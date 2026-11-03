@@ -239,6 +239,8 @@ static int briefs_zero_iblock_range(struct inode *inode,
 	struct briefs_extent pext;
 	int ret;
 
+	u64 abs;
+
 	ret = briefs_inode_lookup_iblock(inode->i_sb, binfo, iblock, &pext,
 					 true);
 	if (ret == -ENOENT)
@@ -246,9 +248,15 @@ static int briefs_zero_iblock_range(struct inode *inode,
 	if (ret)
 		return ret;
 
-	return briefs_zero_abs_unlocked(inode, binfo,
-					pext.phys + (iblock - pext.offset),
-					offset, len);
+	/* Never zero absolute block 0 (the superblock).  A valid data extent
+	 * never computes to it, so a zero result means a corrupt index entry;
+	 * skip the zeroing instead, as the master punch sites' ab != 0 guard
+	 * did.
+	 */
+	abs = pext.phys + (iblock - pext.offset);
+	if (abs == 0)
+		return 0;
+	return briefs_zero_abs_unlocked(inode, binfo, abs, offset, len);
 }
 
 /*
