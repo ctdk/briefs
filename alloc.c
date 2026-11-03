@@ -776,8 +776,10 @@ void briefs_reserve_block(struct briefs_alloc *alloc, u64 rel_block)
 {
 	struct briefs_bit_path p;
 
+	if (!alloc)
+		return;
 	mutex_lock(&alloc->lock);
-	if (!alloc || !alloc->l0 || rel_block >= alloc->block_count) {
+	if (!alloc->l0 || rel_block >= alloc->block_count) {
 		mutex_unlock(&alloc->lock);
 		return;
 	}
@@ -845,14 +847,17 @@ static void briefs_discard_data_buffer(struct briefs_alloc *alloc, u64 rel_block
 void briefs_free_block(struct briefs_alloc *alloc, u64 rel_block)
 {
 	struct briefs_bit_path p;
-	struct briefs_sb_info *bsi = briefs_sb(alloc->sb);
+	struct briefs_sb_info *bsi;
 
 	/*
 	 * Early exit if allocator is being torn down or filesystem is shut down.
 	 * This prevents NULL pointer dereference when inodes are evicted after
 	 * briefs_put_super() has freed the allocator bitmaps (generic/052 crash).
 	 */
-	if (!alloc || !alloc->l0 || !alloc->l2)
+	if (!alloc)
+		return;
+	bsi = briefs_sb(alloc->sb);
+	if (!alloc->l0 || !alloc->l2)
 		return;
 	if (bsi && (bsi->mount_flags & BRIEFS_MF_SHUTDOWN))
 		return;
