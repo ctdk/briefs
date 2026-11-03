@@ -97,6 +97,6 @@ print("REMOUNT VERIFY OK")
 PY
 
 # dmesg check
-dmesg | tail -20 | grep -a -i "briefs" | grep -a -iE "error|warn|bug|oops|null" && fail "dmesg errors" || true
+dmesg | tail -20 | grep -a -i "briefs" | grep -av "journal replay complete" | grep -a -iE "error|warn|bug|oops|null" && fail "dmesg errors" || true
 umount "$MNT" 2>/dev/null
 echo "==> N=$N ALL PASS"

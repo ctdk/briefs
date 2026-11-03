@@ -221,5 +221,5 @@ echo "==> Phase C remount re-verify OK"
 umount "$MNT" 2>/dev/null
 
 # dmesg check: rover/run-search bugs surface as these signatures
-dmesg | tail -30 | grep -a -i "briefs" | grep -a -iE "error|warn|bug|oops|null|out of range" && fail "dmesg errors" || true
+dmesg | tail -30 | grep -a -i "briefs" | grep -av "journal replay complete" | grep -a -iE "error|warn|bug|oops|null|out of range" && fail "dmesg errors" || true
 echo "==> ALL PASS (phases A+B+C)"
