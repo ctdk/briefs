@@ -1,0 +1,11 @@
+BrieFS build matrix  2026-11-02 20:45:37  git: 163976f-dirty
+
+6.12 PASS cgwb=0
+6.16 FAIL-RESOLVE (no +deb13 headers in apt index)
+6.17 FAIL-RESOLVE (no +deb13 headers in apt index)
+6.18 FAIL-RESOLVE (no +deb13 headers in apt index)
+6.19 FAIL-RESOLVE (no +deb13 headers in apt index)
+7.0 FAIL-RESOLVE (no +deb13 headers in apt index)
+7.1 FAIL-RESOLVE (no +deb13 headers in apt index)
+master PASS cgwb=1
+
