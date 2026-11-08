@@ -215,11 +215,28 @@ out_page:
  */
 static int briefs_zero_abs_unlocked(struct inode *inode,
 				    struct briefs_inode_info *binfo,
-				    u64 abs_block, u32 offset, u32 len)
+				    u64 abs_block, u64 lblock,
+				    u32 offset, u32 len)
 {
+	loff_t from = lblock << BRIEFS_BLOCK_SHIFT;
 	int ret;
 
 	up_write(&binfo->extent_lock);
+	/*
+	 * Make the on-disk image of this block authoritative before the
+	 * read-modify-write below reads it.  The RMW zeroes whatever the disk
+	 * holds, so a dirty folio for this block (buffered write not yet
+	 * written back, or its writeback in flight) is newer than the disk:
+	 * without this flush the RMW reads the stale pre-write image, zeroes
+	 * it, and writes it back over the newer data -- invisible to buffered
+	 * reads (they come from the folio) but the crash image is corrupt and
+	 * journal replay reads the clobbered block (generic/455 md5 mismatch:
+	 * the zero image lands in the log AFTER the data write it destroyed).
+	 * The writeback goes through the iomap path, which reads the extent
+	 * tree under extent_lock shared -- we are NOT holding it here.
+	 */
+	filemap_write_and_wait_range(inode->i_mapping, from,
+				     from + BRIEFS_BLOCK_SIZE - 1);
 	ret = briefs_zero_block_range(inode->i_sb, abs_block, offset, len);
 	down_write(&binfo->extent_lock);
 	return ret;
@@ -256,7 +273,7 @@ static int briefs_zero_iblock_range(struct inode *inode,
 	abs = pext.phys + (iblock - pext.offset);
 	if (abs == 0)
 		return 0;
-	return briefs_zero_abs_unlocked(inode, binfo, abs, offset, len);
+	return briefs_zero_abs_unlocked(inode, binfo, abs, iblock, offset, len);
 }
 
 /*
@@ -507,6 +524,7 @@ static long briefs_do_punch_hole(struct file *file, loff_t offset, loff_t len)
 			if (start_blk >= ext.offset && start_blk < ext_end) {
 				ret = briefs_zero_abs_unlocked(inode, binfo,
 						ext.phys + (start_blk - ext.offset),
+						start_blk,
 						partial_start_off,
 						partial_end_off);
 				if (ret)
@@ -518,6 +536,7 @@ static long briefs_do_punch_hole(struct file *file, loff_t offset, loff_t len)
 		    start_blk < ext_end) {
 			ret = briefs_zero_abs_unlocked(inode, binfo,
 					ext.phys + (start_blk - ext.offset),
+					start_blk,
 					partial_start_off, BRIEFS_BLOCK_SIZE);
 			if (ret)
 				goto out_unlock;
@@ -528,6 +547,7 @@ static long briefs_do_punch_hole(struct file *file, loff_t offset, loff_t len)
 		    (end_blk - 1) < ext_end) {
 			ret = briefs_zero_abs_unlocked(inode, binfo,
 					ext.phys + ((end_blk - 1) - ext.offset),
+					end_blk - 1,
 					0, partial_end_off);
 			if (ret)
 				goto out_unlock;
