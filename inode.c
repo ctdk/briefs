@@ -923,8 +923,26 @@ int briefs_write_inode(struct inode *inode, struct writeback_control *wbc) {
 	 * Log the complete on-disk inode snapshot for crash recovery.
 	 * This captures extent metadata, timestamps, mode, nlink, and the
 	 * trie root in a single record.
+	 *
+	 * Journal a FRESH capture, not @local_di: a writeback thread can
+	 * be delayed between the capture above and this store, and the
+	 * delayed copy would then be journaled as a stale snapshot whose
+	 * record lands after a newer one in the ring -- replay's
+	 * last-wins restores the stale state over the durable fresh slot
+	 * (generic/455).  A capture taken here, at store time, is
+	 * current, so the pending queue can never write a stale record
+	 * even when the writeback thread is delayed.  The VFS-derived
+	 * fields are current in disk_inode here: the mirror above just
+	 * synced them.
 	 */
-	briefs_journal_inode_full(bsi->journal, inode, &local_di);
+	{
+		struct briefs_inode jsnap;
+		struct briefs_disk_inode jdi;
+
+		briefs_snapshot_disk_inode(inode, &jsnap);
+		briefs_cpu_inode_to_disk(&jsnap, &jdi);
+		briefs_journal_inode_full(bsi->journal, inode, &jdi);
+	}
 
 	/*
 	 * Copy the finalized local snapshot into the shared buffer and re-dirty

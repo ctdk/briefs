@@ -498,16 +498,6 @@ u64 briefs_journal_next_block(struct briefs_journal *j, u64 cur) {
 }
 
 /*
- * Get previous journal block (for reading backwards)
- */
-u64 briefs_journal_prev_block(struct briefs_journal *j, u64 cur) {
-	if (cur <= j->journal_start) {
-		return j->journal_end - 1;  /* wrap around */
-	}
-	return cur - 1;
-}
-
-/*
  * Read a journal block from disk using the buffer cache.
  * Returns a buffer_head (caller must brelse), or NULL on error.
  */
@@ -1435,10 +1425,55 @@ int briefs_journal_inode_update(struct briefs_journal *j,
 	rec.mtime_nsec = cpu_to_le64(inode->i_mtime_nsec);
 	rec.ctime_sec = cpu_to_le64(inode->i_ctime_sec);
 	rec.ctime_nsec = cpu_to_le64(inode->i_ctime_nsec);
-	rec.flags = cpu_to_le32(le32_to_cpu(binfo->disk_inode.flags));
-	rec.generation = cpu_to_le64(binfo->disk_inode.generation);
+	/*
+	 * disk_inode.flags is flipped under extent_seq (the inline->tree
+	 * spill sets InodeFlagIndexed inside the write section); read it
+	 * with the retry discipline or a concurrent spill can journal the
+	 * pre-spill flags and replay would clear the indexed bit off a
+	 * tree-backed inode.
+	 */
+	{
+		unsigned int seq;
+		u32 flags;
+		u64 generation;
+
+		do {
+			seq = read_seqcount_begin(&binfo->extent_seq);
+			flags = binfo->disk_inode.flags;
+			generation = binfo->disk_inode.generation;
+		} while (read_seqcount_retry(&binfo->extent_seq, seq));
+		rec.flags = cpu_to_le32(flags);
+		rec.generation = cpu_to_le64(generation);
+	}
 
 	return briefs_journal_write_record(j, JRN_INODE_UPDATE, &rec, sizeof(rec));
+}
+
+/*
+ * briefs_snapshot_disk_inode - copy the in-memory disk inode with the
+ * extent_seq retry discipline.
+ *
+ * The extent fields are mutated under extent_seq, and the DIO end-io
+ * unwritten conversion runs from a WORKQUEUE, so a snapshot taken on a
+ * syscall path can race an in-progress write_seqcount section.  A plain
+ * copy can tear into a half-updated image (e.g. num_extents_total from
+ * before a rebuild next to num_extents_inline from inside it) that would
+ * then be persisted AND journaled verbatim -- journal replay restores
+ * the torn image and the file reads back as holes (generic/455 md5
+ * mismatch after fsx punch/collapse/insert sequences).  Every extent
+ * reader uses this retry loop; the journal snapshot paths must too.
+ */
+u64 briefs_snapshot_disk_inode(struct inode *vfs_inode,
+			       struct briefs_inode *out)
+{
+	struct briefs_inode_info *binfo = briefs_i(vfs_inode);
+	unsigned int seq;
+
+	do {
+		seq = read_seqcount_begin(&binfo->extent_seq);
+		*out = binfo->disk_inode;
+	} while (read_seqcount_retry(&binfo->extent_seq, seq));
+	return seq;
 }
 
 /*
@@ -1452,13 +1487,26 @@ int briefs_persist_and_journal_inode(struct super_block *sb,
 				     struct briefs_inode *di, bool sync)
 {
 	struct briefs_disk_inode disk_di;
+	struct briefs_inode snap;
 	int ret;
 
-	ret = briefs_persist_disk_inode(sb, vfs_inode->i_ino, di, sync);
+	/*
+	 * Snapshot the live inode torn-safely.  Every caller passes
+	 * &binfo->disk_inode (audited); a foreign buffer would indicate a
+	 * new call pattern, so copy it as-is rather than silently drop its
+	 * modifications.
+	 */
+	if (di == &briefs_i(vfs_inode)->disk_inode)
+		briefs_snapshot_disk_inode(vfs_inode, &snap);
+	else
+		snap = *di;
+
+	ret = briefs_persist_disk_inode(sb, vfs_inode->i_ino, &snap, sync);
 	if (ret)
 		return ret;
-	briefs_cpu_inode_to_disk(di, &disk_di);
-	briefs_journal_inode_full(briefs_sb(sb)->journal, vfs_inode, &disk_di);
+	briefs_cpu_inode_to_disk(&snap, &disk_di);
+	briefs_journal_inode_full(briefs_sb(sb)->journal, vfs_inode,
+				  &disk_di);
 	return 0;
 }
 
@@ -1472,12 +1520,61 @@ void briefs_persist_and_journal_inode_warn(struct super_block *sb,
 				    (unsigned long)vfs_inode->i_ino);
 }
 
-/* Journal a full snapshot of @inode's in-memory disk inode. */
+/*
+ * briefs_journal_current_inode - journal a full snapshot of @inode's
+ * in-memory disk inode, writing the record to the ring IMMEDIATELY.
+ *
+ * This is the "journal me now, before the records that depend on me"
+ * entry: the fsync path (whose mark contract requires this snapshot in
+ * the committed window at fsync return, immune to pending-slot races)
+ * and the metadata ops that journal their immediate records (DIR_ADD,
+ * EXTENT_*, XATTR_DATA) after it, so the snapshot always precedes them
+ * in ring order (the generic/640 family).  The capture is torn-safe
+ * (extent_seq retry loop); briefs_btree_drain_dirty makes every index
+ * block the snapshot references durable first.  Direct append makes the
+ * record's ring position final at call time.
+ *
+ * After the direct append, the SAME fresh snapshot is stored through to
+ * the pending slot.  The slot is deliberately not the primary path (a
+ * concurrent writeback store between the queue and the drain could
+ * clobber it, and the drain's batch write can be delayed past a
+ * concurrent newer record by the ring-full back-pressure checkpoint,
+ * generic/455) -- but leaving the slot untouched resurrects whatever it
+ * already held: a pre-truncate snapshot left by an earlier writeback
+ * store would be drained by the NEXT sync into a LATER ring position,
+ * and replay (which walks the window in ring order) would apply that
+ * stale snapshot over this fresh record (proven: 2026-11-08
+ * generic/455 capture, fresh 217088 record at ring 51136, stale 262144
+ * slot-drain record at 51138).  Storing through means a later drain
+ * re-writes the SAME newest content -- one redundant fresh record,
+ * never a regression.
+ *
+ * briefs_journal_write_record() takes write_lock itself; callers holding
+ * extent_lock (the established extent_lock -> write_lock order) are
+ * safe.  No-op for a NULL journal or one in replay.
+ */
 int briefs_journal_current_inode(struct briefs_journal *j, struct inode *inode)
 {
+	struct briefs_inode snap;
 	struct briefs_disk_inode disk_di;
+	int ret;
 
-	briefs_cpu_inode_to_disk(&briefs_i(inode)->disk_inode, &disk_di);
+	if (!j)
+		return 0;
+	if (j->in_replay)
+		return 0;
+
+	ret = briefs_btree_drain_dirty(briefs_i(inode), j->vfs_sb);
+	if (ret)
+		return ret;
+
+	briefs_snapshot_disk_inode(inode, &snap);
+	briefs_cpu_inode_to_disk(&snap, &disk_di);
+	ret = briefs_journal_write_record(j, JRN_INODE_FULL, &disk_di,
+					  sizeof(disk_di));
+	if (ret)
+		return ret;
+
 	return briefs_journal_inode_full(j, inode, &disk_di);
 }
 
@@ -1574,26 +1671,69 @@ static int journal_force_blocks_wait_unlocked(struct briefs_journal *j,
  * metadata flush may safely run after this commit: a crash in between replays
  * the now-durable records and re-derives the on-disk state.
  *
- * own_next == journal_log_start is the transient inside a checkpoint's
- * internal sync (the back-pressure entry fires the checkpoint pre-advance
- * precisely so this is the only shape that reaches the commit point there):
- * the sync wrote and advanced onto the oldest live block, and committing
- * log_end = own_next would persist an EMPTY window -- clobbering the
- * discoverable tail of the previous lap if we crashed between this superblock
- * write and the retire moments later.  The retire's own superblock persist is
- * the authoritative one: it first flushes all owned metadata and the allocator
- * bitmaps (making the just-written block's records unnecessary), then sets
- * log_start = log_end = write_pos.  Skip the commit here so only the retire
- * ever moves the tail across a lap boundary.
+ * own_next == journal_log_start is the lap boundary: a full lap of forced
+ * records sits below own_next and the [start, end) window convention cannot
+ * represent it (start == end reads as empty).  Both the skip (which strands
+ * the block the sync just forced, generic/455) and the log_end step-back
+ * (which resurrects retired records) are wrong there; the boundary branch
+ * below retires to own_next instead -- see its comment for the argument.
  */
 static int journal_commit_tail_locked(struct briefs_journal *j, u64 own_next,
 				      u64 own_count)
 {
+	u64 log_start = le64_to_cpu(j->sb->journal_log_start);
 	int ret;
 
-	if (own_count <= j->committed_count ||
-	    own_next == le64_to_cpu(j->sb->journal_log_start))
+	/*
+	 * A wider concurrent sync already committed past us (ring block
+	 * numbers are not orderable; the monotonic own_count guards the
+	 * tail against moving backwards).  Nothing of ours is unclaimed.
+	 */
+	if (own_count <= j->committed_count)
 		return 0;
+
+	if (own_next == log_start) {
+		/*
+		 * Lap boundary: the sync's final advance landed on
+		 * journal_log_start, so a full lap of records sits below
+		 * own_next and the window [log_start, own_next) would read as
+		 * EMPTY -- the [start, end) convention cannot represent a
+		 * whole-lap window.  Two arrival shapes reach this point:
+		 * a checkpoint's internal sync (which runs after its own
+		 * retire), and an fsync's own sync whose entry room check was
+		 * suppressed because a concurrent checkpoint held
+		 * in_checkpoint (proven: 2026-11-08 generic/455 capture, sb
+		 * log_start=51197 log_end=51196, fresh snapshot durable at
+		 * ring 51196 -- the block the sync just forced).
+		 *
+		 * Neither skipping nor stepping back is correct.  The skip
+		 * strands the block the sync just forced: durable, below no
+		 * retire boundary, undiscoverable -- the fsync returns success
+		 * and the mark cut at its return replays a stale snapshot
+		 * (generic/455).  Committing log_end = prev(own_next) instead
+		 * excludes that very block and wraps the window around to
+		 * resurrect the lap a retire may just have declared dead --
+		 * replay rebuilds stale inodes over durable direct slots
+		 * (same capture family; refuted 2026-11-08).
+		 *
+		 * Retire to own_next instead.  The boundary claim "everything
+		 * below own_next is durable" is true by construction: every
+		 * block of the lap below own_next was captured in some sync's
+		 * force range, every such sync ran its metadata barrier, and
+		 * this sync forced its own tail blocks -- the only effects
+		 * not yet barrier-flushed are this sync's, whose caller has
+		 * not returned yet, so losing them to a crash here is legal.
+		 * The retire leaves an empty window, so replay stands on the
+		 * direct slots, which the caller's post-commit metadata
+		 * barrier and flush_owned() make current before the fsync
+		 * returns.  This is the same retire a back-pressure
+		 * checkpoint performs, just paced by the lap instead of the
+		 * record count, and it releases write_lock nowhere (its block
+		 * I/O runs under the lock like the tail's always has), so no
+		 * concurrent commit can interleave with it.
+		 */
+		return briefs_journal_retire_locked(j, own_next, own_count);
+	}
 
 	j->sb->journal_log_end = cpu_to_le64(own_next);
 	ret = briefs_journal_sync_superblock(j);
@@ -1704,8 +1844,11 @@ static int __briefs_journal_sync_locked(struct briefs_journal *j, bool checkpoin
 			return ret;
 	}
 
-	if (!j->dirty)
+	if (!j->dirty) {
+		pr_debug("briefs: sync early-out not-dirty write_pos=%llu synced_pos=%llu\n",
+			 j->write_pos, j->synced_pos);
 		return 0;
+	}
 
 	/*
 	 * Back-pressure: a long stream of fsyncs can advance write_pos around
@@ -1921,7 +2064,7 @@ int briefs_journal_trie_free(struct briefs_journal *j, u64 abs_block)
  * JRN_INODE_FULL records for the same inode into a single journal write.
  */
 int briefs_journal_inode_full(struct briefs_journal *j, struct inode *inode,
-                              const struct briefs_disk_inode *di)
+			      const struct briefs_disk_inode *di)
 {
 	struct briefs_inode_info *binfo = briefs_i(inode);
 
@@ -1976,6 +2119,7 @@ int briefs_journal_inode_full(struct briefs_journal *j, struct inode *inode,
 	 * pending_snapshots comment in struct briefs_journal), at
 	 * O_SYNC/DIRSYNC inode sync, or at evict. Re-queueing an already
 	 * queued inode just overwrites the slot: the latest snapshot wins.
+	 *
 	 */
 	spin_lock(&j->pending_snap_lock);
 	memcpy(&binfo->pending_journal_snapshot, di,

@@ -407,9 +407,6 @@ int briefs_journal_sync(struct briefs_journal *j);
 /* Get next journal block */
 u64 briefs_journal_next_block(struct briefs_journal *j, u64 cur);
 
-/* Get previous journal block (for wrapping) */
-u64 briefs_journal_prev_block(struct briefs_journal *j, u64 cur);
-
 /* Write directory update to journal */
 int briefs_journal_dir_update(struct briefs_journal *j, u64 parent_ino, u64 child_ino,
                               const char *name, size_t name_len, u8 op, u8 ftype);
@@ -465,7 +462,7 @@ int briefs_journal_trie_free(struct briefs_journal *j, u64 abs_block);
  * DSYNC exchange path (briefs_flush_pending_journal_snapshots).
  */
 int briefs_journal_inode_full(struct briefs_journal *j, struct inode *inode,
-                              const struct briefs_disk_inode *di);
+			      const struct briefs_disk_inode *di);
 
 /*
  * briefs_persist_and_journal_inode - persist a CPU inode to its on-disk block
@@ -482,6 +479,8 @@ int briefs_journal_inode_full(struct briefs_journal *j, struct inode *inode,
  * which guard on !journal->in_replay) keep their own guard and are NOT routed
  * here -- the wrapper journals unconditionally.
  */
+u64 briefs_snapshot_disk_inode(struct inode *vfs_inode,
+			       struct briefs_inode *out);
 int briefs_persist_and_journal_inode(struct super_block *sb,
 				     struct inode *vfs_inode,
 				     struct briefs_inode *di, bool sync);
