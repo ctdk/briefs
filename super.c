@@ -41,6 +41,30 @@ int briefs_sync_fs(struct super_block *sb, int wait)
 	int ret = 0;
 
 	/*
+	 * Re-run the writeback wait before draining.  sync_filesystem
+	 * calls sync_inodes_sb() before ->sync_fs, but its wait
+	 * (wait_sb_inodes) deliberately does not wait for writeback that
+	 * STARTS after it splices the superblock's writeback list: a few
+	 * inodes can still be mid-writeback when the sync reaches the
+	 * drain.  Their pending slots hold creation-time snapshots, and
+	 * the drain would journal those stale images as the newest record
+	 * for the inode -- while the stragglers' writeback then persists
+	 * the fresh direct slot, which the stale record clobbers at
+	 * replay (generic/048/049 residual race: a contiguous run of
+	 * tail files restored at their creation size).  A second
+	 * sync_inodes_sb() pass catches the stragglers (their writeback
+	 * is on the sb list by now, so the new splice covers them), so
+	 * the drain below captures every inode's post-writeback state.
+	 * The pass is cheap when nothing is under writeback: the list is
+	 * clean and it returns without I/O.  Only on the wait=1 call
+	 * (the one sync_filesystem issues after its own sync_inodes_sb);
+	 * the wait=0 call runs before the first writeback pass, so
+	 * re-waiting there is pointless.
+	 */
+	if (wait && !sb_rdonly(sb))
+		sync_inodes_sb(sb);
+
+	/*
 	 * Always enter the journal sync.  Its pending-snapshot drain runs
 	 * before the ring-dirty check by design, and briefs_write_inode()
 	 * queues a snapshot without dirtying the ring.  Gating on j->dirty let

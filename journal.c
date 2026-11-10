@@ -1568,14 +1568,45 @@ int briefs_journal_current_inode(struct briefs_journal *j, struct inode *inode)
 	if (ret)
 		return ret;
 
+	/*
+	 * Capture, append, and store-through under one write_lock hold.
+	 * The capture and the record append must be atomic with respect to
+	 * each other: every INODE_FULL append serializes on j->write_lock,
+	 * so ring position order is lock-acquisition order, and a capture
+	 * taken before acquiring the lock can be appended after a
+	 * concurrent writer already journaled the inode's newer state --
+	 * a stale snapshot then occupies a LATER ring position than the
+	 * fresh record, and replay's window-order last-wins restores the
+	 * stale one (generic/455 residual, proven from two run-33
+	 * captures).
+	 *
+	 * The store-through must ALSO stay inside the hold.  It re-queues
+	 * this inode's slot with the just-journaled state, and the pending
+	 * drain's round loop re-reads the queue each round precisely so
+	 * it can pick up such re-queues and supersede any stale batch
+	 * record a mid-batch back-pressure checkpoint (which releases
+	 * write_lock in its barrier) let land after this fresh append.
+	 * If the store-through ran after the unlock, the drain could slip
+	 * its final count==0 check into that gap, exit, and leave the
+	 * fresh slot unjournaled -- the stale record would stand last in
+	 * the window (the run-33 shape: fresh at ring 51197, drain's
+	 * stale capture at 51198, nothing after).
+	 */
+	mutex_lock(&j->write_lock);
+	if (briefs_sb_shutdown(j->vfs_sb)) {
+		mutex_unlock(&j->write_lock);
+		return -EROFS;
+	}
 	briefs_snapshot_disk_inode(inode, &snap);
 	briefs_cpu_inode_to_disk(&snap, &disk_di);
-	ret = briefs_journal_write_record(j, JRN_INODE_FULL, &disk_di,
-					  sizeof(disk_di));
-	if (ret)
-		return ret;
+	ret = __briefs_journal_write_record_locked(j, JRN_INODE_FULL,
+						   &disk_di,
+						   sizeof(disk_di));
+	if (!ret)
+		ret = briefs_journal_inode_full(j, inode, &disk_di);
+	mutex_unlock(&j->write_lock);
 
-	return briefs_journal_inode_full(j, inode, &disk_di);
+	return ret;
 }
 
 /*
@@ -2142,25 +2173,24 @@ int briefs_journal_inode_full(struct briefs_journal *j, struct inode *inode,
  *
  * The dequeue runs under pending_snap_lock so it cannot race the sync-entry
  * flush or briefs_free_inode; the inode cannot be freed underneath us because
- * free_inode serializes on the same lock. The record write happens after the
- * lock is dropped, from the local copy, so no inode pointer survives into
- * the sleeping write.
+ * free_inode serializes on the same lock.  The snapshot capture and the
+ * record append then run under one j->write_lock hold, taken here (the
+ * callers do NOT hold it); the inode pointer survives the sleep because the
+ * caller holds an inode reference (evict, or an active write).
  *
- * LOCKING FIX: this used to call __briefs_journal_write_record_locked()
- * directly, but its caller (briefs_inode_sync, the IS_SYNC/IS_DIRSYNC
- * write path) does NOT hold j->write_lock -- the "_locked" contract is
- * that the caller holds it (every other caller goes through
- * briefs_journal_write_record, the serialized public entry).  Take the
- * public entry here so O_SYNC metadata writes cannot interleave with a
- * concurrent journal writer (the 011 livelock family).  Also tolerate a
- * NULL journal (journaless mount): there is nothing to flush, and the
- * old code returned -EINVAL up the O_SYNC write path.
+ * LOCKING: taking write_lock here explicitly (instead of the
+ * briefs_journal_write_record public entry) is what lets the CAPTURE move
+ * inside the hold -- see the capture-site comment for why the
+ * capture-then-wait-for-the-lock gap resurrected stale state
+ * (generic/455).  This also keeps the O_SYNC metadata writes serialized
+ * against concurrent journal writers (the 011 livelock family).  Also
+ * tolerate a NULL journal (journaless mount): there is nothing to flush,
+ * and the old code returned -EINVAL up the O_SYNC write path.
  */
 int briefs_flush_inode_pending_journal_snapshot(struct briefs_journal *j,
                                                  struct inode *inode)
 {
 	struct briefs_inode_info *binfo = briefs_i(inode);
-	struct jrn_inode_full rec;
 	bool pending = false;
 
 	if (!j)
@@ -2184,10 +2214,6 @@ int briefs_flush_inode_pending_journal_snapshot(struct briefs_journal *j,
 				j->pending_snap_count--;
 			}
 		} else {
-			memset(&rec, 0, sizeof(rec));
-			rec.ino = cpu_to_le64(inode->i_ino);
-			memcpy(rec.inode_data, &binfo->pending_journal_snapshot,
-			       sizeof(struct briefs_disk_inode));
 			binfo->has_pending_journal_snapshot = false;
 			if (!list_empty(&binfo->pending_snap_list)) {
 				list_del_init(&binfo->pending_snap_list);
@@ -2201,8 +2227,48 @@ int briefs_flush_inode_pending_journal_snapshot(struct briefs_journal *j,
 	if (!pending)
 		return 0;
 
-	return briefs_journal_write_record(j, JRN_INODE_FULL, &rec,
-					    sizeof(rec));
+	/*
+	 * Capture and append under one write_lock hold, NOT between the
+	 * dequeue and the record write.  Every INODE_FULL append
+	 * serializes on j->write_lock, so ring position order is
+	 * lock-acquisition order; a capture parked here (the old code
+	 * copied the snapshot under pending_snap_lock, dropped it, then
+	 * took write_lock) can be appended after a concurrent writer
+	 * already journaled the inode's newer state -- the stale snapshot
+	 * then occupies a LATER ring position than the fresh record, and
+	 * replay's window-order last-wins restores it over the fresh one
+	 * (the generic/455 capture-then-wait gap).  Capturing the current
+	 * disk_inode after taking write_lock also supersedes the slot
+	 * copy wholesale: the slot always holds a past state, and the
+	 * torn-safe seqcount capture is never worse (the
+	 * generic/048/049 writeback-straggler stale-slot race).
+	 *
+	 * The caller (evict, IS_SYNC/IS_DIRSYNC inode sync) holds an
+	 * inode reference, so the inode pointer survives the sleep on
+	 * write_lock.
+	 */
+	{
+		struct briefs_inode snap;
+		struct briefs_disk_inode di;
+		struct jrn_inode_full rec;
+		int ret;
+
+		mutex_lock(&j->write_lock);
+		if (briefs_sb_shutdown(j->vfs_sb)) {
+			mutex_unlock(&j->write_lock);
+			return -EROFS;
+		}
+		memset(&rec, 0, sizeof(rec));
+		rec.ino = cpu_to_le64(inode->i_ino);
+		briefs_snapshot_disk_inode(inode, &snap);
+		briefs_cpu_inode_to_disk(&snap, &di);
+		memcpy(rec.inode_data, &di, sizeof(di));
+		ret = __briefs_journal_write_record_locked(j, JRN_INODE_FULL,
+							   &rec,
+							   sizeof(rec));
+		mutex_unlock(&j->write_lock);
+		return ret;
+	}
 }
 
 /*
@@ -2211,12 +2277,18 @@ int briefs_flush_inode_pending_journal_snapshot(struct briefs_journal *j,
  * writes may sleep); uses the _locked record writer directly.
  *
  * Two-phase batch, per iteration: (1) one pending_snap_lock critical
- * section copies up to `count` snapshots out of their slots and unlinks
- * the inodes -- the single critical section is what makes it safe to touch
- * the slots: producers and briefs_free_inode serialize on the same
- * spinlock, so every inode we unlink is still alive. (2) the lock dropped,
- * write the records from the local copies, holding no inode pointer across
- * the sleeping writes.
+ * section unlinks the inodes and captures each one's CURRENT disk_inode
+ * (torn-safe seqcount copy) into the batch -- the single critical section
+ * is what makes it safe to touch the slots: producers and
+ * briefs_free_inode serialize on the same spinlock, so every inode we
+ * unlink is still alive -- (2) the lock dropped, write the records from
+ * the local copies, holding no inode pointer across the sleeping writes.
+ *
+ * The capture takes the current disk_inode rather than the slot's stored
+ * copy: the slot holds a past state (every store copies disk_inode at
+ * store time), and journaling it let a stale record lose to its own
+ * replay application over a newer direct slot (the generic/048/049
+ * residual writeback-straggler race -- see the capture-site comment).
  *
  * The loop picks up producers that raced in during phase 2 of the previous
  * iteration; it is bounded (a sustained producer storm must not livelock
@@ -2231,22 +2303,36 @@ static int __briefs_journal_flush_pending_locked(struct briefs_journal *j)
 	struct jrn_inode_full *batch;
 	int ret = 0;
 	int round;
+#define DRAIN_BATCH 64
 
-	for (round = 0; round < 8; round++) {
+	/*
+	 * Chunked batch.  The scratch array is capped at DRAIN_BATCH (64
+	 * entries, ~36 kB, order-3) and the loop re-reads the queue each
+	 * round, so a 1000-snapshot queue takes ~16 small allocations
+	 * instead of one contiguous ~556 kB order-8 kmalloc.  That single
+	 * big allocation FAILED under memory fragmentation (generic/048
+	 * residual, proven: an OOM dump immediately before a syncfs whose
+	 * drain returned -ENOMEM with pending=1000, the test's sync
+	 * ignoring the error, and the following godown losing every
+	 * unjournaled snapshot -- a contiguous block was unavailable even
+	 * with ~165 MB free).  A small GFP_NOFS allocation survives
+	 * fragmentation and never re-enters the filesystem through
+	 * reclaim while we hold j->write_lock.  Round bound 1024 covers
+	 * a pathological queue of 64k snapshots; the queue is drained
+	 * fully on the next sync entry at the latest, and an allocation
+	 * failure still propagates as a hard error.
+	 */
+	for (round = 0; round < 1024; round++) {
 		u32 count = READ_ONCE(j->pending_snap_count);
 		u32 n = 0, k;
 
 		if (count == 0)
 			break;
 
-		/* Cap the batch so the scratch array stays a modest kmalloc
-		 * even for a pathological queue; whatever does not fit this
-		 * round is picked up by the next round/next sync entry.
-		 */
-		if (count > 4096)
-			count = 4096;
+		if (count > DRAIN_BATCH)
+			count = DRAIN_BATCH;
 
-		batch = kmalloc_array(count, sizeof(*batch), GFP_KERNEL);
+		batch = kmalloc_array(count, sizeof(*batch), GFP_NOFS);
 		if (!batch)
 			return ret ? ret : -ENOMEM;
 
@@ -2256,11 +2342,32 @@ static int __briefs_journal_flush_pending_locked(struct briefs_journal *j)
 				list_first_entry(&j->pending_snapshots,
 						 struct briefs_inode_info,
 						 pending_snap_list);
+			struct briefs_inode snap;
+			struct briefs_disk_inode di;
 
 			batch[n].ino = cpu_to_le64(binfo->vfs_inode.i_ino);
-			memcpy(batch[n].inode_data,
-			       &binfo->pending_journal_snapshot,
-			       sizeof(struct briefs_disk_inode));
+			/*
+			 * Capture the CURRENT disk_inode, not the slot
+			 * copy (generic/048/049 residual race): the slot
+			 * holds a past state of disk_inode, and journaling
+			 * it lets replay restore the stale image over a
+			 * newer direct slot whenever the fresh store (a
+			 * writeback straggler the sync wait did not cover)
+			 * lands after this copy.  The capture is torn-safe
+			 * and non-sleeping (seqcount retry), so it is safe
+			 * under pending_snap_lock.  The index nodes the
+			 * captured state references are journal-owned dirty
+			 * buffers; every caller of this drain follows it
+			 * with the metadata barrier (the sync flow's own
+			 * journal_metadata_barrier_unlocked, the
+			 * checkpoint's pre-retire barrier), which flushes
+			 * the whole owned set before the sync returns --
+			 * so the record never outlives its referenced
+			 * nodes' durability.
+			 */
+			briefs_snapshot_disk_inode(&binfo->vfs_inode, &snap);
+			briefs_cpu_inode_to_disk(&snap, &di);
+			memcpy(batch[n].inode_data, &di, sizeof(di));
 			memset(batch[n].reserved, 0,
 			       sizeof(batch[n].reserved));
 			binfo->has_pending_journal_snapshot = false;
