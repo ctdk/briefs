@@ -659,7 +659,7 @@ void briefs_free_inode_data(struct inode *inode)
 		 */
 		binfo->disk_inode.dir_trie_root = 0;
 		if (briefs_persist_disk_inode(inode->i_sb, inode->i_ino,
-					      &binfo->disk_inode, false))
+					      &binfo->disk_inode, false, briefs_i(inode)))
 			pr_warn_ratelimited("briefs: inode %lu persist failed\n",
 					    (unsigned long)inode->i_ino);
 
@@ -692,7 +692,7 @@ void briefs_free_inode_data(struct inode *inode)
 		briefs_extent_write_end(binfo);
 
 		if (briefs_persist_disk_inode(inode->i_sb, inode->i_ino,
-					      &binfo->disk_inode, false))
+					      &binfo->disk_inode, false, briefs_i(inode)))
 			pr_warn_ratelimited("briefs: inode %lu persist failed\n",
 					    (unsigned long)inode->i_ino);
 		return;

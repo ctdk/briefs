@@ -455,6 +455,16 @@ struct briefs_inode_info {
 	bool has_pending_journal_snapshot;
 	struct list_head pending_snap_list;
 	/*
+	 * Materialization stamp counter (see the snapshot_seq comment in
+	 * briefs_format.h): bumped once per journal capture
+	 * (briefs_snapshot_disk_inode) and once per direct-slot persist
+	 * (briefs_persist_disk_inode), so every durable copy of this
+	 * inode's image carries a unique, strictly-increasing version.
+	 * Rebased to the loaded image's stamp at read_inode; zero in
+	 * freshly created inodes (their first materialization stamps 1).
+	 */
+	atomic64_t snap_stamp;
+	/*
 	 * Per-inode dirty-node tracking (P1): the set of this inode's B+tree
 	 * node blocks dirtied since the last drain. btree_commit_node() records
 	 * every node it dirties here, so briefs_journal_inode_full() can make
@@ -1120,7 +1130,8 @@ bool briefs_sb_shutdown(struct super_block *sb);
 int briefs_shutdown(struct super_block *sb, u32 flags);
 const char *briefs_error_policy_name(struct super_block *sb);
 int briefs_persist_disk_inode(struct super_block *sb, u64 ino,
-                               const struct briefs_inode *src, bool sync);
+			       const struct briefs_inode *src, bool sync,
+			       struct briefs_inode_info *stamper);
 struct buffer_head *briefs_get_zero_block(struct super_block *sb, u64 block);
 
 /* Map on-disk user_flags to VFS inode flags. */

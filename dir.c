@@ -568,7 +568,7 @@ static void briefs_unwind_new_entry(struct inode *dir, struct dentry *new_dentry
 				new_dentry->d_name.len);
 	briefs_journal_dir_del(bsi->journal, dir->i_ino, new_dentry);
 	if (briefs_persist_disk_inode(dir->i_sb, inode->i_ino,
-				      &binfo->disk_inode, false))
+				      &binfo->disk_inode, false, briefs_i(dir)))
 		pr_warn_ratelimited("briefs: inode %lu persist failed\n",
 				    (unsigned long)inode->i_ino);
 }
@@ -638,7 +638,8 @@ int briefs_link(struct dentry *old_dentry, struct inode *dir,
 		struct briefs_inode_info *binfo = briefs_i(inode);
 		binfo->disk_inode.nlinks = inode->i_nlink;
 		ret = briefs_persist_disk_inode(dir->i_sb, inode->i_ino,
-								&binfo->disk_inode, false);
+					&binfo->disk_inode, false,
+					briefs_i(dir));
 		if (ret) {
 			pr_err("briefs: link failed to persist target inode: %d\n", ret);
 			briefs_unwind_new_entry(dir, new_dentry, inode, bsi);
@@ -801,7 +802,7 @@ restore_nlink:
 	}
 	binfo->disk_inode.nlinks = inode->i_nlink;
 	if (briefs_persist_disk_inode(inode->i_sb, inode->i_ino,
-				      &binfo->disk_inode, false))
+				      &binfo->disk_inode, false, briefs_i(inode)))
 		pr_warn_ratelimited("briefs: inode %lu persist failed\n",
 				    (unsigned long)inode->i_ino);
 
@@ -951,7 +952,7 @@ static int briefs_rename_exchange(struct inode *old_dir, struct dentry *old_dent
 	inode_set_ctime_to_ts(old_inode, now);
 	briefs_sync_inode_times(old_inode, &old_binfo->disk_inode);
 	ret = briefs_persist_disk_inode(old_inode->i_sb, old_inode->i_ino,
-					&old_binfo->disk_inode, false);
+					&old_binfo->disk_inode, false, briefs_i(old_inode));
 	if (ret) goto fail;
 	briefs_journal_inode_update(bsi->journal, old_inode);
 	mark_inode_dirty(old_inode);
@@ -960,7 +961,7 @@ static int briefs_rename_exchange(struct inode *old_dir, struct dentry *old_dent
 	inode_set_ctime_to_ts(new_inode, now);
 	briefs_sync_inode_times(new_inode, &new_binfo->disk_inode);
 	ret = briefs_persist_disk_inode(new_inode->i_sb, new_inode->i_ino,
-					&new_binfo->disk_inode, false);
+					&new_binfo->disk_inode, false, briefs_i(new_inode));
 	if (ret) goto fail;
 	briefs_journal_inode_update(bsi->journal, new_inode);
 	mark_inode_dirty(new_inode);
@@ -1097,7 +1098,7 @@ static int briefs_rename_replace_target(struct inode *new_dir,
 		ret = briefs_persist_disk_inode(old_target->i_sb,
 						old_target->i_ino,
 						&old_target_binfo->disk_inode,
-						false);
+						false, briefs_i(old_target));
 		if (ret)
 			return ret;
 	}
@@ -1141,7 +1142,7 @@ static int briefs_rename_move_parent(struct inode *old_dir,
 	briefs_journal_inode_update(bsi->journal, inode);
 
 	ret = briefs_persist_disk_inode(inode->i_sb, inode->i_ino,
-					&binfo->disk_inode, false);
+					&binfo->disk_inode, false, briefs_i(inode));
 	return ret;
 }
 
@@ -1165,7 +1166,7 @@ static void briefs_rename_restore_parent(struct inode *old_dir,
 	set_nlink(new_dir, old_newdir_nlink);
 	moved_binfo->disk_inode.parent_inode = old_parent_ino;
 	if (briefs_persist_disk_inode(inode->i_sb, inode->i_ino,
-				      &moved_binfo->disk_inode, false))
+				      &moved_binfo->disk_inode, false, briefs_i(inode)))
 		pr_warn_ratelimited("briefs: inode %lu persist failed\n",
 				    (unsigned long)inode->i_ino);
 	briefs_journal_inode_update(bsi->journal, old_dir);

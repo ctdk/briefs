@@ -395,7 +395,9 @@ struct briefs_inode {
 	__u64 rdev;                /* device number (block/char special files) */
 	__u64 generation;         /* inode generation for stable NFS file handles */
 	__u32 user_flags;         /* FS_*_FL bits visible to chattr/lsattr */
-	__u8 reserved[68];        /* zero padded to 512 bytes */
+	__u32 _pad1;               /* mirror of the on-disk pad */
+	__u64 snapshot_seq;       /* mirror of the on-disk stamp; see briefs_disk_inode */
+	__u8 reserved[56];        /* zero padded to 512 bytes */
 };
 
 /* On-disk inode - 512 bytes (little endian) */
@@ -432,7 +434,29 @@ struct briefs_disk_inode {
 	__le64 rdev;
 	__le64 generation;
 	__le32 user_flags;       /* FS_*_FL bits visible to chattr/lsattr */
-	__u8 reserved[68];
+	/*
+	 * The stamp and the padding below live INSIDE the old 68-byte
+	 * reserved area, so every pre-existing field keeps its on-disk
+	 * offset: user_flags stays at 440, and _pad1 (the old
+	 * reserved[0..3]) keeps the u64 8-aligned at 448.  Images written
+	 * by older kernels carry zeros here, which replay treats as the
+	 * old apply-always behaviour; old kernels round-trip the bytes
+	 * inside their opaque reserved copy.
+	 *
+	 * Snapshot sequence stamp: a strictly-increasing per-inode version
+	 * issued at every MATERIALIZATION of this image -- each journal
+	 * capture (briefs_snapshot_disk_inode) and each direct-slot persist
+	 * (briefs_persist_disk_inode) bumps the same per-inode counter and
+	 * stamps its copy after taking the content, so capture order is
+	 * stamp order regardless of ring append order.  Replay compares a
+	 * record's stamp against the on-disk slot's stamp and refuses an
+	 * older capture (the generic/455 two-drain interleave).  The
+	 * counter is re-based above the loaded image's stamp at read_inode
+	 * and, for a cacheless persist, the slot's own stamp + 1 stands in.
+	 */
+	__le32 _pad1;
+	__le64 snapshot_seq;
+	__u8 reserved[56];
 };
 
 static inline void briefs_disk_extent_to_cpu(const struct briefs_disk_extent *src,
@@ -493,6 +517,8 @@ static inline void briefs_disk_inode_to_cpu(const struct briefs_disk_inode *src,
 	dst->rdev = le64_to_cpu(src->rdev);
 	dst->generation = le64_to_cpu(src->generation);
 	dst->user_flags = le32_to_cpu(src->user_flags);
+	dst->_pad1 = le32_to_cpu(src->_pad1);
+	dst->snapshot_seq = le64_to_cpu(src->snapshot_seq);
 	memcpy(dst->reserved, src->reserved, sizeof(dst->reserved));
 }
 
@@ -534,6 +560,8 @@ static inline void briefs_cpu_inode_to_disk(const struct briefs_inode *src,
 	dst->rdev = cpu_to_le64(src->rdev);
 	dst->generation = cpu_to_le64(src->generation);
 	dst->user_flags = cpu_to_le32(src->user_flags);
+	dst->_pad1 = cpu_to_le32(src->_pad1);
+	dst->snapshot_seq = cpu_to_le64(src->snapshot_seq);
 	memcpy(dst->reserved, src->reserved, sizeof(dst->reserved));
 }
 

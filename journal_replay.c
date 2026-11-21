@@ -132,7 +132,8 @@ static int replay_dir_update(struct super_block *sb, struct jrn_dir_update *rec)
 			 rec->op == 0 ? "add" : "del", parent_ino,
 			 name_len < 64 ? (int)name_len : 64, rec->name, ret,
 			 (unsigned long long)pbinfo->disk_inode.dir_trie_root);
-		int pret = briefs_persist_disk_inode(sb, parent_ino, &binfo->disk_inode, false);
+		int pret = briefs_persist_disk_inode(sb, parent_ino, &binfo->disk_inode,
+						       false, binfo);
 		if (pret) {
 			pr_err("briefs: replay failed to persist parent inode %llu: %d\n",
 			       parent_ino, pret);
@@ -384,6 +385,34 @@ static int replay_inode_full(struct super_block *sb, struct jrn_inode_full *rec)
 		}
 	}
 
+	/*
+	 * Snapshot-sequence guard: refuse an OLDER snapshot for a slot whose
+	 * content is NEWER.  Every disk_inode mutation stamps the image under
+	 * the extent_seq seqcount (briefs_extent_write_end), the counter is
+	 * re-based above the on-disk stamp at inode load, and every journal
+	 * record and persisted slot carries the image's stamp -- so stamps are
+	 * comparable within an inode lineage across mounts.  Window-order
+	 * replay applied records last-wins, which let a capture reordered
+	 * behind a fresher record by the drain's mid-batch back-pressure
+	 * barrier (the generic/455 two-drain interleave) restore stale size
+	 * or extent state over the newer slot.  Equal stamps apply (same
+	 * state, idempotent); both zero (pre-stamp image) apply (old
+	 * behaviour preserved).
+	 */
+	{
+		const struct briefs_disk_inode *snap =
+			(const struct briefs_disk_inode *)rec->inode_data;
+		u64 snap_seq = le64_to_cpu(snap->snapshot_seq);
+
+		if (snap_seq != 0 &&
+		    snap_seq < le64_to_cpu(di->snapshot_seq)) {
+			pr_debug("briefs: replay skipping older inode_full %llu (snap seq %llu < slot seq %llu)\n",
+				 ino, snap_seq, le64_to_cpu(di->snapshot_seq));
+			brelse(bh);
+			return 0;
+		}
+	}
+
 	memcpy(di, rec->inode_data, sizeof(struct briefs_disk_inode));
 	err = briefs_sync_write_buffer(bh, sb, "replay inode full");
 	brelse(bh);
@@ -527,13 +556,23 @@ DEFINE_REPLAY_HASH_FREE(nlink_hash, replay_nlink_hash, briefs_replay_nlink)
  * locking.  Idempotent: a later record for the same ino overwrites the entry.
  */
 static int replay_xattr_final_set(struct briefs_journal *j, u64 ino,
-				  u64 xattr_offset)
+				  u64 xattr_offset, u64 stamp)
 {
 	struct briefs_replay_xattr_final *e = replay_xattr_final_insert(j, ino);
 
 	if (!e)
 		return -ENOMEM;
-	e->xattr_offset = xattr_offset;
+	/*
+	 * Stamp-wins, not last-wins: replay_inode_full refuses an older
+	 * snapshot (the snapshot_seq guard), so the pass-1 final must not
+	 * be overwritten by a later-but-older record either.  Equal stamps
+	 * overwrite (same state, idempotent); a ZERO stamp is unversioned
+	 * and always wins (the FUSE bridge and pre-stamp kernels).
+	 */
+	if (stamp == 0 || stamp >= e->stamp) {
+		e->xattr_offset = xattr_offset;
+		e->stamp = stamp;
+	}
 	return 0;
 }
 
@@ -574,13 +613,23 @@ static int replay_trie_root_add(struct briefs_journal *j, u64 root_ref)
  * page when the re-derivation rebuilds an empty trie (see
  * replay_pin_map in briefs_journal.h).
  */
-static int replay_pin_set(struct briefs_journal *j, u64 ino, u64 root_ref)
+static int replay_pin_set(struct briefs_journal *j, u64 ino, u64 root_ref,
+			  u64 stamp)
 {
 	struct briefs_replay_pin *e = replay_pin_map_insert(j, ino);
 
 	if (!e)
 		return -ENOMEM;
-	e->root_ref = root_ref;
+	/*
+	 * Stamp-wins, not last-wins: mirror replay_inode_full's
+	 * snapshot_seq guard so the pin map never adopts an older
+	 * record's trie root over a newer one.  A ZERO stamp is
+	 * unversioned and always wins.
+	 */
+	if (stamp == 0 || stamp >= e->stamp) {
+		e->root_ref = root_ref;
+		e->stamp = stamp;
+	}
 	return 0;
 }
 
@@ -836,7 +885,8 @@ static int replay_inode_full_pass(struct super_block *sb,
 	if (!bsi->journal)
 		return 0;
 
-	replay_xattr_final_set(bsi->journal, ino, xo);
+	replay_xattr_final_set(bsi->journal, ino, xo,
+			       le64_to_cpu(di->snapshot_seq));
 	/*
 	 * Collect the snapshot's dir_trie_root so the pass boundary can mark its
 	 * trie's blocks as off-limits for pool reuse (see replay_trie_excluded).
@@ -851,7 +901,8 @@ static int replay_inode_full_pass(struct super_block *sb,
 	 */
 	if (!ret)
 		ret = replay_pin_set(bsi->journal, ino,
-				     le64_to_cpu(di->dir_trie_root));
+				     le64_to_cpu(di->dir_trie_root),
+				     le64_to_cpu(di->snapshot_seq));
 	return ret;
 }
 

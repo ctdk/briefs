@@ -270,6 +270,7 @@ struct briefs_replay_xattr_final {
 	struct hlist_node node;
 	u64 ino;
 	u64 xattr_offset;
+	u64 stamp;		/* snapshot_seq of the image this came from */
 };
 
 /*
@@ -316,6 +317,7 @@ struct briefs_replay_pin {
 	struct hlist_node node;
 	u64 ino;
 	u64 root_ref;		/* on-disk trie ref, 0 = empty */
+	u64 stamp;		/* snapshot_seq of the image this came from */
 };
 
 /*

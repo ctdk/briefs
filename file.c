@@ -489,7 +489,7 @@ int briefs_promote_inline_data(struct inode *inode)
 	briefs_journal_extent_alloc(bsi->journal, inode->i_ino, 0, phys, 1, 0);
 	briefs_journal_current_inode(bsi->journal, inode);
 	err = briefs_persist_disk_inode(inode->i_sb, inode->i_ino,
-					&binfo->disk_inode, false);
+					&binfo->disk_inode, false, briefs_i(inode));
 	if (err)
 		return err;
 
@@ -1467,7 +1467,7 @@ int briefs_symlink(struct mnt_idmap *idmap, struct inode *dir,
 
 		/* Persist updated inode with inline target */
 		if (briefs_persist_disk_inode(dir->i_sb, inode->i_ino,
-					      &binfo->disk_inode, false))
+					      &binfo->disk_inode, false, briefs_i(dir)))
 			pr_warn_ratelimited("briefs: inode %lu persist failed\n",
 					    (unsigned long)inode->i_ino);
 	} else if (len > BRIEFS_INODE_INLINE_DATA_SIZE) {
@@ -1523,7 +1523,7 @@ int briefs_symlink(struct mnt_idmap *idmap, struct inode *dir,
 
 		/* Persist updated inode with extent */
 		if (briefs_persist_disk_inode(dir->i_sb, inode->i_ino,
-					      &briefs_i(inode)->disk_inode, false))
+					      &briefs_i(inode)->disk_inode, false, briefs_i(dir)))
 			pr_warn_ratelimited("briefs: inode %lu persist failed\n",
 					    (unsigned long)inode->i_ino);
 	}

@@ -1468,12 +1468,26 @@ u64 briefs_snapshot_disk_inode(struct inode *vfs_inode,
 {
 	struct briefs_inode_info *binfo = briefs_i(vfs_inode);
 	unsigned int seq;
+	u64 stamp;
 
 	do {
 		seq = read_seqcount_begin(&binfo->extent_seq);
 		*out = binfo->disk_inode;
 	} while (read_seqcount_retry(&binfo->extent_seq, seq));
-	return seq;
+
+	/*
+	 * Materialization stamp: every capture of this image gets a
+	 * strictly-increasing per-inode version, issued AFTER the content
+	 * copy so the stamp never understates the content's recency (see
+	 * the snapshot_seq comment in briefs_format.h).  Capture order is
+	 * therefore stamp order, independent of the ring append order --
+	 * which is what lets replay refuse an older capture that a
+	 * mid-drain back-pressure barrier reordered behind a fresher one
+	 * (the generic/455 two-drain interleave).
+	 */
+	stamp = atomic64_inc_return(&binfo->snap_stamp);
+	WRITE_ONCE(out->snapshot_seq, stamp);
+	return stamp;
 }
 
 /*
@@ -1501,7 +1515,8 @@ int briefs_persist_and_journal_inode(struct super_block *sb,
 	else
 		snap = *di;
 
-	ret = briefs_persist_disk_inode(sb, vfs_inode->i_ino, &snap, sync);
+	ret = briefs_persist_disk_inode(sb, vfs_inode->i_ino, &snap, sync,
+					briefs_i(vfs_inode));
 	if (ret)
 		return ret;
 	briefs_cpu_inode_to_disk(&snap, &disk_di);

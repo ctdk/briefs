@@ -395,7 +395,8 @@ static int briefs_inode_rmw_begin(struct super_block *sb, struct inode *inode,
  * journal replay).  Returns 0 on success, negative errno on error.
  */
 int briefs_persist_disk_inode(struct super_block *sb, u64 ino,
-                               const struct briefs_inode *src, bool sync)
+			       const struct briefs_inode *src, bool sync,
+			       struct briefs_inode_info *stamper)
 {
 	struct briefs_disk_inode *di;
 	struct buffer_head *bh;
@@ -426,6 +427,34 @@ int briefs_persist_disk_inode(struct super_block *sb, u64 ino,
 	if (ret)
 		goto out_release;
 	briefs_cpu_inode_to_disk(src, di);
+	/*
+	 * Materialization stamp: this slot write is the newest durable
+	 * copy of the inode's state, so it gets a stamp strictly higher
+	 * than every earlier materialization of the same lineage --
+	 * captures of journal records bump the same per-inode counter (see
+	 * briefs_snapshot_disk_inode and the snapshot_seq comment in
+	 * briefs_format.h), so replay can order records against slots and
+	 * each other by stamp instead of by ring append order.
+	 *
+	 * The caller passes its own binfo: an ilookup() here DEADLOCKED
+	 * (briefs_free_inode_data persists during evict, and ilookup waits
+	 * on the very inode being evicted -- __wait_on_freeing_inode).
+	 * @stamper is NULL only for persists that have no live inode:
+	 * freeing a dead inode's slot (the image is zeroed and the
+	 * generation guard already refuses stale records on freed slots)
+	 * and replay-side bookkeeping -- where the slot's own stamp + 1
+	 * stands in (a cacheless persist happens after the lineage's last
+	 * stamped materialization, so slot+1 never understates).
+	 */
+	if (stamper) {
+		u64 stamp;
+
+		stamp = atomic64_inc_return(&stamper->snap_stamp);
+		di->snapshot_seq = cpu_to_le64(stamp);
+	} else {
+		di->snapshot_seq =
+			cpu_to_le64(le64_to_cpu(di->snapshot_seq) + 1);
+	}
 	if (sync) {
 		/* synchronous write-through: mark + sync after unlocking the buffer
 		 * (sync_dirty_buffer locks internally).  No pin/track -- the content
@@ -719,7 +748,7 @@ struct inode *briefs_new_inode(struct mnt_idmap *idmap, struct inode *dir,
 		goto fail_iget;
 
 	/* Persist the on-disk inode */
-	ret = briefs_persist_disk_inode(dir->i_sb, ino, &binfo->disk_inode, false);
+	ret = briefs_persist_disk_inode(dir->i_sb, ino, &binfo->disk_inode, false, briefs_i(dir));
 	if (ret)
 		goto fail_iget;
 
@@ -920,6 +949,25 @@ int briefs_write_inode(struct inode *inode, struct writeback_control *wbc) {
 	briefs_sync_inode_fields(inode, &binfo->disk_inode);
 
 	/*
+	 * Materialization stamp: this direct slot write is the newest
+	 * durable copy of the inode's state, so it takes the next value of
+	 * the same per-inode counter the journal captures use (see
+	 * briefs_snapshot_disk_inode and the snapshot_seq comment in
+	 * briefs_format.h).  write_inode writes the slot through its own
+	 * RMW rather than briefs_persist_disk_inode, so it must stamp
+	 * itself or the slot would read as older than every journal record
+	 * and replay could regress it with a stale one.  Stamp the local
+	 * copy AND mirror it back into the live disk_inode so the next
+	 * capture's copy carries it too.
+	 */
+	{
+		u64 stamp = atomic64_inc_return(&binfo->snap_stamp);
+
+		local_di.snapshot_seq = cpu_to_le64(stamp);
+		binfo->disk_inode.snapshot_seq = stamp;
+	}
+
+	/*
 	 * Log the complete on-disk inode snapshot for crash recovery.
 	 * This captures extent metadata, timestamps, mode, nlink, and the
 	 * trie root in a single record.
@@ -1013,6 +1061,12 @@ struct inode *briefs_alloc_vfs_inode(struct super_block *sb) {
 	xa_init(&binfo->btree_dirty_nodes);
 	binfo->btree_dirty_degraded = false;
 	binfo->trie_gen = 0;
+	/* Slab reuse: the materialization counter must start at 0 (the
+	 * slab ctor does not zero briefs_inode_info; a stale counter would
+	 * stamp journal captures out of order vs the loaded slot).  The
+	 * read path re-bases it above the on-disk stamp.
+	 */
+	atomic64_set(&binfo->snap_stamp, 0);
 	/*
 	 * The slab ctor (briefs_init_once) only inits the VFS inode; it does not
 	 * zero the rest of briefs_inode_info, so on slab reuse cached_max_end would
@@ -1125,6 +1179,14 @@ static int briefs_read_and_fill_inode(struct inode *inode)
 	binfo = briefs_i(inode);
 	memcpy(&binfo->disk_inode, &cpu_di, sizeof(struct briefs_inode));
 	binfo->inode_number = ino;
+
+	/*
+	 * Re-base the materialization counter at the loaded image's stamp
+	 * so every in-mount capture/persist stamps strictly higher than
+	 * anything already on disk or in the journal for this inode
+	 * lineage (see the snapshot_seq comment in briefs_format.h).
+	 */
+	atomic64_set(&binfo->snap_stamp, cpu_di.snapshot_seq);
 
 	/* Set VFS inode fields from disk inode */
 	inode->i_mode = cpu_di.filemode;
@@ -1412,7 +1474,7 @@ void briefs_free_inode_num(struct super_block *sb, u64 ino) {
 	 * valid magic.  This is metadata bookkeeping, not a durability boundary,
 	 * so just mark the buffer dirty and let the block cache write it back.
 	 */
-	briefs_persist_disk_inode(sb, ino, &zero_di, false);
+	briefs_persist_disk_inode(sb, ino, &zero_di, false, NULL);
 
 	/*
 	 * Log the inode free before recycling the number.  This lets replay free
