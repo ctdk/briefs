@@ -5,7 +5,90 @@ measured by fresh full-suite and targeted runs on the VM.
 
 ## Overview
 
-**Current state (2026-11-03, branch `refactor-round-4` at `db04712`,
+**Current state (2026-11-22, `master` at `0cd5413`, merged and pushed):
+the generic/455 log-writes flake and the generic/048/049 residual are
+CLOSED, and an on-disk format addition closes the last replay-ordering
+race by construction.**  Three campaigns, all root-caused from
+captured forensics before their fixes shipped:
+
+* **The generic/455 md5-mismatch flake** (worst ~1-in-5) decomposed
+  into seven journal holes: torn inode captures racing the workqueue
+  DIO extent conversion, fresh-record stranding at capture, stale
+  pending-slot resurrection, delayed-writeback stale stores, the
+  lap-boundary commit stranding or resurrecting a full lap, the punch
+  boundary zero's raw RMW reading a stale block image, and the
+  capture-then-wait-for-write_lock gap that could append a stale
+  snapshot after a fresher record.  Fixed by `9f53207` + `fe9e2b7`:
+  torn-safe seqcount snapshot helper, direct ring write +
+  store-through in `briefs_journal_current_inode`, retire-to-own_next
+  at the lap boundary, and a `filemap_write_and_wait_range` before
+  the punch RMW.  Refuted designs are recorded in code comments (the
+  pending-slot extent_seq guard regressed 547 to ~50%; the step-back
+  commit resurrected retired laps; folio rewrites of the punch zero
+  corrupt under O_DIRECT).  Validation: 455x100 = 100/100 on the
+  instrumented rig, 547 solo 8/8, crash battery 30/30, perf parity
+  held (seq_fsync 1.04x, +1 record/fsync).
+
+* **The generic/048/049 residual tail-size loss** = four stacked
+  holes: an OOM-fragile order-8 drain batch allocation (a ~556 kB
+  contiguous kmalloc failing under fragmentation with 165 MB free,
+  silently no-oping the whole sync), stale slot copies journaled
+  while the authoritative disk_inode was fresh, splice-hole
+  writeback stragglers (`wait_sb_inodes` does not wait for writeback
+  starting after its splice), and a drain exit window between a fresh
+  append and its store-through.  Fixed by `b7e1407`: chunked 64-entry
+  GFP_NOFS drain batches, fresh torn-safe captures at journal time,
+  `sync_fs` re-running `sync_inodes_sb` before draining, and
+  capture+append+store-through under one write_lock hold.  Mixed
+  048/049/455 loop 0/20 (was ~1-in-16), battery 30/30.
+
+* **snapshot_seq materialization stamps** (`ea4bfda`, plus the Go
+  mirror `9594f6c` in briefs-utils): the stamp rides inside the
+  512-byte inode image at offset 448 (carved from the reserved
+  interior; every pre-existing field keeps its byte offset --
+  `user_flags` stays at 440).  Every journal capture and slot persist
+  bumps a per-inode counter and stamps its copy after taking the
+  content, so capture order is stamp order regardless of ring append
+  order; replay refuses an older snapshot against a newer slot, and
+  a zero stamp is unversioned-always-apply (FUSE bridge, pre-stamp
+  images).  This closes the two-concurrent-drain interleave residual
+  by construction: 794x100 = 100/100.  Hard-won gotchas are in code
+  comments: a format change must keep every pre-existing field
+  byte-identical (sizeof alone proves nothing), and an ilookup() from
+  an evict-path callee self-deadlocks.
+
+**Latest full-suite runs (both fresh, zero hangs):**
+
+* **11-09, the 455-fix tree** (archive `run-20261108-...` recorded in
+  `1ee4c1d`/`e5012e5`): **452 PASS / 1 FAIL / 339 NR / 2 SK / 0
+  HANG** -- best tally to date.  `311` the lone failure; 455, 547,
+  753 and 794 ALL PASS in-suite.
+
+* **11-22, the stamp tree** (archive `run-20261122-192529-kernel.txt`,
+  `0cd5413`): **450 PASS / 3 FAIL / 339 NR / 2 SK / 0 HANG.**  The
+  three FAILs all triaged: `311` (accepted), `753` (its round-4-era
+  dmesg-checker flake -- pre-existing `failed to read inode block`
+  lines under deliberate dm-error injection), and `299` (one in-gate
+  aio-dio-verifier magic mismatch, then 13/13 solo passes on this
+  build against a 10/10 record since its 2026-09 fix -- load-timing
+  one-shot, not a regression).
+
+* **Perf spot-check** (`7a67503`): the stamps and drain fixes cost
+  nothing measurable -- journal records and checkpoints for the
+  seq_fsync leg are byte-identical, no briefs function exceeds 1% of
+  profile self time, and a same-session A/B with a bit-identical
+  rebuild of the 11-09 build scores identically (~0.95x both): the
+  parity drift since 11-09 is the std VM's aged qcow2 backing store,
+  not code.  Rule recorded: perf comparisons on a fresh device or
+  the perf VM, never the churned std VM disk.
+
+`generic/794` (the 455 clone with the dump-forensics hook that drove
+all of the above) is permanently registered in group.list and runs in
+every suite.  The accepted FAIL set is down to `311` alone, plus the
+standing 475/492 skips and the two flake-class tests (753 dmesg, 299
+under extreme load).
+
+**Prior state (2026-11-03, branch `refactor-round-4` at `db04712`,
 unpushed):** the round-4 refactor (the 52-step staged plan) is
 complete and gated on `7.3.0-rc4-lockdep+`.  Every step passed the
 138-check integration suite and its targeted xfstests; the closing

@@ -9,6 +9,33 @@ says nothing about bare-metal performance.
 
 ## Round record
 
+**Targeted re-measures (2026-11), after the round below:**
+
+* **Random 4k reads are no longer a weak point.**  The ~65%-of-ext4
+  number below predated the 09-28 `BH_Verified` CRC memoization (the
+  W9b Stage-1 fix), which removed ~29 µs/IO of per-lookup node CRC
+  from exactly this path; W3 was simply never re-run.  Re-measured
+  2026-11-10 with the identical rig (`w3-rerun.sh`, same device,
+  same job specs, same cold-start protocol):
+  **W3a qd1 97.0% / W3b qd32 95.4% / W9a mmap 93.7%** of ext4 --
+  inside ext4's own rep spread.  The residual 3-6% is the per-read
+  extent-tree walk (`extent_lock` shared + seqcount + 2-3
+  buffer-cache `sb_bread`s + a linear leaf scan) vs ext4's
+  in-memory extent cache; not worth an extent cache at this device
+  class (re-open only on fast devices; leaf binary search is a
+  freebie for the next btree touch).
+
+* **Write shapes held through the 2026-11 correctness campaigns.**
+  The fsync/osync/ld_shape shapes were re-run after the 455 fixes
+  (2026-11-09): seq_fsync **1.04x**, seq_osync 1.03x, ld_shape 1.08x,
+  +1 journal record/fsync, checkpoint cadence unchanged (169 per
+  10240-fsync leg).  A 2026-11-30 spot-check on the snapshot-stamp
+  build showed ~0.96x, and a same-device A/B with a bit-identical
+  rebuild of the 11-09 build scored identically (~0.95x both): the
+  drift is the std VM's aged qcow2 backing (ext4 also fell ~6%), not
+  a code cost.  Rule: compare perf on a fresh device or the perf VM,
+  never the churned std VM disk.
+
 **run-20260929-034931** (2026-09-29, ~15.5h total): all six
 filesystems, full workload matrix, zero failed or timed-out fio
 invocations, no BrieFS dmesg splats (module loaded and mounted cleanly
