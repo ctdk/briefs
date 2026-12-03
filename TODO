@@ -12,6 +12,12 @@
 - bare metal testing
 - large volume testing
 - identify more sysfs/debugfs/procfs variables worth exporting
+- `ptime` inode timestamp; this was mentioned in the linux-fsdev mailing list as
+  a potential field accessible with statx() for ext4 as a "persistent time"
+  timestamp that could be set on an inode and kept if it were, for example,
+  copied from one location to another while ctime would be updated. I thought it
+  sounded interesting, so it's going in the TODO file as a "maybe" for the
+  future.
 
 Much further down the list, if ever, items:
 - Optional data journaling
