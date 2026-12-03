@@ -463,11 +463,70 @@ int briefs_fill_super(struct super_block *sb, struct fs_context *fc) {
 		ret = -EINVAL;
 		goto out_release;
 	}
-	if (le64_to_cpu(bsb->feature_incompat) & ~BRIEFS_FEATURE_INCOMPAT_BTREE) {
+	/*
+	 * Feature gate (clean break).  BTREE is the v0.9.0 base; DATA_START
+	 * and ITABLE2 are the resize-campaign bits (resize-tool-plan.md):
+	 * set only by the offline resize tool, together with their
+	 * explicit superblock fields.  A resized volume is refused by any
+	 * kernel that does not know the bits -- it would derive a stale
+	 * data region base or read the single-arm inode table.
+	 */
+	if (le64_to_cpu(bsb->feature_incompat) &
+	    ~(BRIEFS_FEATURE_INCOMPAT_BTREE |
+	      BRIEFS_FEATURE_INCOMPAT_DATA_START |
+	      BRIEFS_FEATURE_INCOMPAT_ITABLE2)) {
 		pr_err("briefs: unknown incompatible feature bits 0x%llx\n",
-		       le64_to_cpu(bsb->feature_incompat) & ~BRIEFS_FEATURE_INCOMPAT_BTREE);
+		       le64_to_cpu(bsb->feature_incompat) &
+		       ~(BRIEFS_FEATURE_INCOMPAT_BTREE |
+			 BRIEFS_FEATURE_INCOMPAT_DATA_START |
+			 BRIEFS_FEATURE_INCOMPAT_ITABLE2));
 		ret = -EINVAL;
 		goto out_release;
+	}
+
+	/*
+	 * Resize-extension field consistency: each bit must carry its
+	 * explicit field (a bit without its field is a torn resize --
+	 * refuse), and each field without its bit must be zero (an old
+	 * kernel's derived layout is authoritative for its images).
+	 */
+	{
+		u64 fin = le64_to_cpu(bsb->feature_incompat);
+		u64 drs = le64_to_cpu(bsb->data_region_start);
+		u64 it2 = le64_to_cpu(bsb->inode_table_offset2);
+
+		if ((fin & BRIEFS_FEATURE_INCOMPAT_DATA_START) && !drs) {
+			pr_err("briefs: DATA_START bit set but data_region_start is 0\n");
+			ret = -EINVAL;
+			goto out_release;
+		}
+		if (!(fin & BRIEFS_FEATURE_INCOMPAT_DATA_START) && drs) {
+			pr_err("briefs: data_region_start set without the DATA_START bit\n");
+			ret = -EINVAL;
+			goto out_release;
+		}
+		if ((fin & BRIEFS_FEATURE_INCOMPAT_ITABLE2) && !it2) {
+			pr_err("briefs: ITABLE2 bit set but inode_table_offset2 is 0\n");
+			ret = -EINVAL;
+			goto out_release;
+		}
+		if (!(fin & BRIEFS_FEATURE_INCOMPAT_ITABLE2) && it2) {
+			pr_err("briefs: inode_table_offset2 set without the ITABLE2 bit\n");
+			ret = -EINVAL;
+			goto out_release;
+		}
+		if (drs && (drs < le64_to_cpu(bsb->eat_offset) ||
+			    drs >= le64_to_cpu(bsb->total_blocks))) {
+			pr_err("briefs: data_region_start %llu out of range\n", drs);
+			ret = -EINVAL;
+			goto out_release;
+		}
+		if (it2 && (it2 < le64_to_cpu(bsb->eat_offset) ||
+			    it2 >= le64_to_cpu(bsb->total_blocks))) {
+			pr_err("briefs: inode_table_offset2 %llu out of range\n", it2);
+			ret = -EINVAL;
+			goto out_release;
+		}
 	}
 
 	bsi->sb_bh = bh;

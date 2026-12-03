@@ -553,24 +553,85 @@ static inline struct mutex *briefs_inode_block_lock(struct super_block *sb,
 	return &bsi->inode_block_locks[block % BRIEFS_INODE_BLOCK_LOCKS];
 }
 
+/*
+ * Data region base (absolute block of rel 0).  Derived from the
+ * allocator pool position for every pre-resize image
+ * (trie_node_pool_start + trie_blocks_used); the offline resize tool
+ * relocates/rebuilds the pool, which would move the derived value, so
+ * a resized volume carries an explicit data_region_start gated by
+ * BRIEFS_FEATURE_INCOMPAT_DATA_START.  Zero = not present = derive.
+ * Every extent phys, trie ref, and xattr block is absolute, so this
+ * base must never move on an existing volume (resize-tool-plan.md).
+ */
+static inline u64 briefs_data_region_start(struct briefs_superblock *sb)
+{
+	u64 explicit_start = le64_to_cpu(sb->data_region_start);
+
+	if (explicit_start)
+		return explicit_start;
+	return le64_to_cpu(sb->trie_node_pool_start) +
+	       le64_to_cpu(sb->trie_blocks_used);
+}
+
 /* Convert data-relative block to absolute block number */
 static inline u64 data_to_abs(struct briefs_superblock *sb, u64 rel_block)
 {
-	return le64_to_cpu(sb->trie_node_pool_start) +
-	       le64_to_cpu(sb->trie_blocks_used) + rel_block;
+	return briefs_data_region_start(sb) + rel_block;
 }
 
 /* Convert absolute block number back to data-relative */
 static inline u64 abs_to_data(struct briefs_superblock *sb, u64 abs_block)
 {
-	return abs_block - (le64_to_cpu(sb->trie_node_pool_start) +
-	                  le64_to_cpu(sb->trie_blocks_used));
+	return abs_block - briefs_data_region_start(sb);
 }
 
 /* Convenience: first block of the inode table on disk */
 static inline u64 briefs_inode_table_start(struct briefs_superblock *sb)
 {
 	return le64_to_cpu(sb->inode_table_offset);
+}
+
+/*
+ * Region 1's capacity in inodes: the table runs from
+ * inode_table_offset up to eat_offset (the EAT block follows the
+ * table in the mkfs layout; the EAT is dead metadata but its offset
+ * is fixed, making the boundary a stable derivation with no extra
+ * superblock field).
+ */
+static inline u64 briefs_inode_table_region1_count(struct briefs_superblock *sb,
+						   u64 inodes_per_block)
+{
+	return (le64_to_cpu(sb->eat_offset) -
+		le64_to_cpu(sb->inode_table_offset)) * inodes_per_block;
+}
+
+/*
+ * Absolute inode-table block holding @ino, for the one- or two-arm
+ * layout.  Region 1 (inos 1..S) is at inode_table_offset; when
+ * inode_table_offset2 is set (BRIEFS_FEATURE_INCOMPAT_ITABLE2, the
+ * resize tool's inode-map extension), inos beyond S live at the
+ * second region: existing inodes keep their addresses, so NFS
+ * generation-based handles stay valid.  The region-relative index
+ * (what briefs_inode_block_lock hashes) is returned via @rel_index
+ * when non-NULL; the lock hash is consistent within a region, and
+ * cross-region sharing of one mutex is harmless false contention.
+ */
+static inline u64 briefs_inode_table_block(struct briefs_superblock *sb,
+					   u64 ino, u64 inodes_per_block,
+					   u64 *rel_index)
+{
+	u64 idx = ino - 1;
+	u64 region1 = briefs_inode_table_region1_count(sb, inodes_per_block);
+
+	if (sb->inode_table_offset2 && idx >= region1) {
+		if (rel_index)
+			*rel_index = idx - region1;
+		return le64_to_cpu(sb->inode_table_offset2) +
+		       (idx - region1) / inodes_per_block;
+	}
+	if (rel_index)
+		*rel_index = idx;
+	return le64_to_cpu(sb->inode_table_offset) + idx / inodes_per_block;
 }
 
 #ifdef __KERNEL__

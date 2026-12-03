@@ -13,7 +13,7 @@
 #define _BRIEFS_INODE_MAGIC 0x494E4F44  /* "INOD" */
 
 /* Define the number of reserved/padding bytes in the superblock */
-#define _BRIEFS_SUPER_RESERVED 648
+#define _BRIEFS_SUPER_RESERVED 624
 
 #define _BRIEFS_ROOT_INO 1
 #define _BRIEFS_BAD_INO  2
@@ -264,6 +264,20 @@ struct briefs_superblock {
 	/* utf8, null padded */
 	unsigned char label[64];
 
+	/*
+	 * Resize-extension fields (reserved for the offline resize tool,
+	 * briefs-notes/resize-tool-plan.md).  Zero on every image written
+	 * before the resize campaign: data_region_start==0 means derive
+	 * it as trie_node_pool_start + trie_blocks_used (the original
+	 * layout), and inode_table_offset2==0 means the single-arm inode
+	 * table.  A nonzero data_region_start or inode_table_offset2 is
+	 * gated by its feature_incompat bit below, so pre-campaign kernels
+	 * refuse a resized image instead of deriving a stale layout.
+	 */
+	__le64 data_region_start;    /* absolute block: data region base */
+	__le64 inode_table_offset2;  /* second inode table region (mode I) */
+	__le64 resize_seq;           /* completed-resize counter (cosmetic) */
+
 	/* Superblock padding */
 	unsigned char reserved[_BRIEFS_SUPER_RESERVED];
 }; /* 1024 bytes */
@@ -275,6 +289,10 @@ struct briefs_superblock {
  * understood. The v0.9.0 B+ tree extent index is the first one.
  */
 #define BRIEFS_FEATURE_INCOMPAT_BTREE 0x0000000000000001ULL /* B+ tree extent index (v0.9.0) */
+/* explicit data_region_start (resized volume) */
+#define BRIEFS_FEATURE_INCOMPAT_DATA_START 0x0000000000000002ULL
+/* inode table region 2 (resized volume) */
+#define BRIEFS_FEATURE_INCOMPAT_ITABLE2 0x0000000000000004ULL
 
 /* Extent entry - 32 bytes (in-memory, CPU endian) */
 struct briefs_extent {

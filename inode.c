@@ -26,13 +26,13 @@ struct buffer_head *briefs_read_inode_block(struct super_block *sb, u64 ino,
                                              struct briefs_disk_inode **di)
 {
 	struct briefs_sb_info *bsi = sb->s_fs_info;
-	u64 inodeTableBlock, inodeIndex, inodeBlock, inodeOffset;
+	u64 table_block, index, slot_off;
 	struct buffer_head *bh;
 
 	if (!bsi || !bsi->sb)
 		return ERR_PTR(-EIO);
 
-	/* ino == 0 would wrap inodeIndex to ~0ULL; a corrupt dir entry pointing
+	/* ino == 0 would wrap index to ~0ULL; a corrupt dir entry pointing
 	 * at a garbage ino yields an inode block past the device end, which
 	 * sb_bread() would busy-loop on unkillably (see briefs_trie_read_page()).
 	 * Reject before the read.
@@ -40,17 +40,18 @@ struct buffer_head *briefs_read_inode_block(struct super_block *sb, u64 ino,
 	if (ino == 0)
 		return ERR_PTR(-EINVAL);
 
-	inodeTableBlock = briefs_inode_table_start(bsi->sb);
-	inodeIndex = ino - 1;
-	inodeBlock = inodeIndex / (sb->s_blocksize / BRIEFS_INODE_SIZE);
-	inodeOffset = (inodeIndex % (sb->s_blocksize / BRIEFS_INODE_SIZE)) * BRIEFS_INODE_SIZE;
+	table_block = briefs_inode_table_block(bsi->sb, ino,
+					       sb->s_blocksize / BRIEFS_INODE_SIZE,
+					       NULL);
+	index = ino - 1;
+	slot_off = (index % (sb->s_blocksize / BRIEFS_INODE_SIZE)) * BRIEFS_INODE_SIZE;
 
-	if (!briefs_block_in_range(sb, inodeTableBlock + inodeBlock)) {
+	if (!briefs_block_in_range(sb, table_block)) {
 		pr_err("briefs: inode %llu maps to out-of-range block\n", ino);
 		return ERR_PTR(-EIO);
 	}
 
-	bh = sb_bread(sb, inodeTableBlock + inodeBlock);
+	bh = sb_bread(sb, table_block);
 	if (!bh) {
 		pr_err("briefs: failed to read inode block for ino %llu\n", ino);
 		return ERR_PTR(-EIO);
@@ -75,7 +76,7 @@ struct buffer_head *briefs_read_inode_block(struct super_block *sb, u64 ino,
 		return ERR_PTR(-EIO);
 	}
 
-	*di = (struct briefs_disk_inode *)(bh->b_data + inodeOffset);
+	*di = (struct briefs_disk_inode *)(bh->b_data + slot_off);
 	return bh;
 }
 
@@ -91,16 +92,17 @@ struct buffer_head *briefs_read_inode_block(struct super_block *sb, u64 ino,
 void briefs_readahead_inode(struct super_block *sb, u64 ino)
 {
 	struct briefs_sb_info *bsi = sb->s_fs_info;
-	u64 inodeTableBlock, inodeBlock;
+	u64 table_block;
 
 	if (!bsi || !bsi->sb || ino == 0)
 		return;
 
-	inodeTableBlock = briefs_inode_table_start(bsi->sb);
-	inodeBlock = (ino - 1) / (sb->s_blocksize / BRIEFS_INODE_SIZE);
+	table_block = briefs_inode_table_block(bsi->sb, ino,
+					       sb->s_blocksize / BRIEFS_INODE_SIZE,
+					       NULL);
 
-	if (briefs_block_in_range(sb, inodeTableBlock + inodeBlock))
-		sb_breadahead(sb, inodeTableBlock + inodeBlock);
+	if (briefs_block_in_range(sb, table_block))
+		sb_breadahead(sb, table_block);
 }
 
 /*
@@ -125,25 +127,26 @@ void briefs_readahead_dir_trie_root(struct super_block *sb, u64 ino)
 	struct briefs_sb_info *bsi = sb->s_fs_info;
 	struct briefs_disk_inode *di;
 	struct buffer_head *bh;
-	u64 inodeTableBlock, inodeIndex, inodeBlock, inodeOffset, root;
+	u64 table_block, index, slot_off, root;
 
 	if (!bsi || !bsi->sb || ino == 0)
 		return;
 
-	inodeTableBlock = briefs_inode_table_start(bsi->sb);
-	inodeIndex = ino - 1;
-	inodeBlock = inodeIndex / (sb->s_blocksize / BRIEFS_INODE_SIZE);
-	inodeOffset = (inodeIndex % (sb->s_blocksize / BRIEFS_INODE_SIZE)) * BRIEFS_INODE_SIZE;
+	table_block = briefs_inode_table_block(bsi->sb, ino,
+					       sb->s_blocksize / BRIEFS_INODE_SIZE,
+					       NULL);
+	index = ino - 1;
+	slot_off = (index % (sb->s_blocksize / BRIEFS_INODE_SIZE)) * BRIEFS_INODE_SIZE;
 
-	if (!briefs_block_in_range(sb, inodeTableBlock + inodeBlock))
+	if (!briefs_block_in_range(sb, table_block))
 		return;
 
-	bh = sb_getblk(sb, inodeTableBlock + inodeBlock);
+	bh = sb_getblk(sb, table_block);
 	if (!bh)
 		return;
 
 	if (buffer_uptodate(bh)) {
-		di = (struct briefs_disk_inode *)(bh->b_data + inodeOffset);
+		di = (struct briefs_disk_inode *)(bh->b_data + slot_off);
 		root = le64_to_cpu(di->dir_trie_root);
 		if (root != 0 &&
 		    briefs_block_in_range(sb, TRIE_REF_BLOCK(root)))
@@ -170,24 +173,25 @@ u64 briefs_load_dir_trie_root(struct super_block *sb, u64 ino)
 	struct briefs_sb_info *bsi = sb->s_fs_info;
 	struct briefs_disk_inode *di;
 	struct buffer_head *bh;
-	u64 inodeTableBlock, inodeIndex, inodeBlock, inodeOffset, root;
+	u64 table_block, index, slot_off, root;
 
 	if (!bsi || !bsi->sb || ino == 0)
 		return 0;
 
-	inodeTableBlock = briefs_inode_table_start(bsi->sb);
-	inodeIndex = ino - 1;
-	inodeBlock = inodeIndex / (sb->s_blocksize / BRIEFS_INODE_SIZE);
-	inodeOffset = (inodeIndex % (sb->s_blocksize / BRIEFS_INODE_SIZE)) * BRIEFS_INODE_SIZE;
+	table_block = briefs_inode_table_block(bsi->sb, ino,
+					       sb->s_blocksize / BRIEFS_INODE_SIZE,
+					       NULL);
+	index = ino - 1;
+	slot_off = (index % (sb->s_blocksize / BRIEFS_INODE_SIZE)) * BRIEFS_INODE_SIZE;
 
-	if (!briefs_block_in_range(sb, inodeTableBlock + inodeBlock))
+	if (!briefs_block_in_range(sb, table_block))
 		return 0;
 
-	bh = sb_bread(sb, inodeTableBlock + inodeBlock);
+	bh = sb_bread(sb, table_block);
 	if (!bh)
 		return 0;
 
-	di = (struct briefs_disk_inode *)(bh->b_data + inodeOffset);
+	di = (struct briefs_disk_inode *)(bh->b_data + slot_off);
 	root = le64_to_cpu(di->dir_trie_root);
 	brelse(bh);
 
