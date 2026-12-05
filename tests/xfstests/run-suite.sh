@@ -460,11 +460,19 @@ RUN_TIMESTAMP="$(date +%Y%m%d-%H%M%S)"
 # Ensure log directory exists
 mkdir -p "$LOG_DIR"
 
+# BrieFS-specific tests (tests/briefs/, the per-FSTYP directory --
+# the resize rig and the crash-replay forensics rig) are ALWAYS part
+# of the suite: they are this filesystem's own regression tests, so
+# they sweep in automatically even when the caller passes only the
+# generic list.  The generic group.list sweep stays the caller's
+# invocation convention; the briefs sweep is additive.
+BRIEFS_LIST=$(awk '/^[^#]/ {print "briefs/"$1}' 	/xfstests/tests/briefs/group.list 2>/dev/null)
+
 # Resume support: skip tests that have already been run
 RESUME_FROM="${RESUME_FROM:-}"
 SKIP_UNTIL_DONE=false
 
-for testname in "$@"; do
+for testname in "$@" $BRIEFS_LIST; do
     testbase="${testname##*/}"
 
     # Resume support: skip until we find the test we left off at
