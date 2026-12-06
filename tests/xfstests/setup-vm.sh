@@ -48,6 +48,21 @@ if [ "$(id -u)" -ne 0 ]; then
 	exit 1
 fi
 
+# xfstests dependency packages.  A VM destroy+recreate reverts to the bare
+# box image and loses everything installed by hand -- dbench was lost that
+# way twice (the 10-26 7.3 round and the 12-05 gate), costing generic/241 a
+# NOTRUN each time.  Keep this list to exactly what the full generic suite
+# actually requires (verified 2026-12-05 against the packages present on the
+# working VM; the not-run set is otherwise stable across recreations).
+# Idempotent; a network-down VM only gets a warning (deps usually present).
+XFSTESTS_DEPS="xfsprogs attr acl lvm2 thin-provisioning-tools dbench fio bc e2fsprogs sqlite3"
+if ! apt-get install -y --no-install-recommends $XFSTESTS_DEPS >/dev/null 2>&1; then
+	echo "  WARN: apt-get install of xfstests deps failed (network down?)" >&2
+	echo "  WARN: ensure these are present: $XFSTESTS_DEPS" >&2
+else
+	echo "=== xfstests deps present/installed: $XFSTESTS_DEPS ==="
+fi
+
 echo "=== building briefs_fs.ko in the VM ==="
 cd "$BRIEFS_SRC"
 make clean >/dev/null 2>&1 || true
@@ -241,6 +256,6 @@ echo
 echo "=== setup complete ==="
 echo "Next: from $XFSTESTS_DIR run:"
 echo "  HOST_OPTIONS=configs/briefs.config ./check -s briefs -g generic"
-echo "(xfstests deps must be installed: apt-get install xfsprogs attr acl lvm2 thin-provisioning-tools ...)"
+echo "(xfstests userspace deps are installed above -- see XFSTESTS_DEPS)"
 echo "NOTE: generic/704/730/731 (scsi_debug) may need 'sudo rmmod scsi_debug' before each run so the"
 echo "      xfstests helper can load/unload the module itself."

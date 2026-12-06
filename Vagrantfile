@@ -102,7 +102,11 @@ Vagrant.configure(2) do |config|
     sudo apt-get update
     sudo DEBIAN_FRONTEND=noninteractive apt-get install git fakeroot linux-headers-amd64 hexedit hexer linux-source debhelper-compat libdw-dev zstd btrfs-progs jfsutils zstd -y
     # xfstests build + runtime deps (for the BrieFS xfstests integration).
-    sudo DEBIAN_FRONTEND=noninteractive apt-get install xfsprogs xfslibs-dev attr acl quota libgdbm-dev liburing-dev libcap-dev indent libaio-dev sqlite3 lvm2 parted gawk fuse3 fio -y
+    # dbench / thin-provisioning-tools / bc were missing from this list and
+    # lost on every VM recreate (dbench cost generic/241 a NOTRUN twice:
+    # the 10-26 7.3 round and the 12-05 gate) -- setup-vm.sh keeps the same
+    # list for an already-provisioned box.
+    sudo DEBIAN_FRONTEND=noninteractive apt-get install xfsprogs xfslibs-dev attr acl quota libgdbm-dev liburing-dev libcap-dev indent libaio-dev sqlite3 lvm2 parted gawk fuse3 fio dbench thin-provisioning-tools bc -y
     cd /usr/local && sudo tar -zxvf /go/targz/go.linux-amd64.tar.gz
     sudo ln -s /usr/local/go/bin/go /usr/local/bin/go
     sudo ln -s /usr/local/go/bin/gofmt /usr/local/bin/gofmt
