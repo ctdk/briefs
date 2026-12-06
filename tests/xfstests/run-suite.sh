@@ -303,7 +303,7 @@ write_archive() {
         for t in "${!STATUS[@]}"; do [ "${STATUS[$t]}" = "$1" ] && nums+=("$t"); done
         printf '# %s (%d)\n' "$2" "${#nums[@]}"
         if [ "${#nums[@]}" -gt 0 ]; then
-            printf '%s\n' "${nums[@]}" | sort -n | xargs -n 16
+            printf '%s\n' "${nums[@]}" | sort -t/ -k2 -n | xargs -n 16
         fi
         echo
     }
@@ -348,12 +348,12 @@ write_archive() {
         emit_group UNKNOWN "UNKNOWN"
         printf '# FSCK WARN (%d)\n' "$fwarn"
         if [ "$fwarn" -gt 0 ]; then
-            printf '%s\n' "${FSCK_WARN_TESTS[@]}" | sort -n | xargs -n 16
+            printf '%s\n' "${FSCK_WARN_TESTS[@]}" | sort -t/ -k2 -n | xargs -n 16
         fi
         echo
         echo "# Per-test status (diff-friendly: <testnum> <category>, sorted by number)"
         local t
-        for t in "${!STATUS[@]}"; do printf '%s %s\n' "$t" "${STATUS[$t]}"; done | sort -n
+        for t in "${!STATUS[@]}"; do printf '%s %s\n' "$t" "${STATUS[$t]}"; done | sort -t/ -k2 -n
     } > "$out"; then
         echo "  -> archive written: $out"
     else
@@ -473,7 +473,17 @@ RESUME_FROM="${RESUME_FROM:-}"
 SKIP_UNTIL_DONE=false
 
 for testname in "$@" $BRIEFS_LIST; do
+    # Identity for logs and the STATUS map is the FULL test name
+    # ("generic/001" vs "briefs/001"), not the bare number: the
+    # tests/briefs/ sweep added tests whose numbers collide with
+    # generic's (briefs/001 vs generic/001), and the bare-number key
+    # made the briefs tests collide with generic's per-test logs
+    # ("already run" skip) and clobber each other's STATUS entry
+    # (2026-12-05 gate: briefs/001-003 never ran, archived as RESUMED
+    # under generic's numbers).  testbase stays for xfstests' own
+    # summary-line matching, which is number-only.
     testbase="${testname##*/}"
+    testsafe="${testname//\//-}"
 
     # Resume support: skip until we find the test we left off at
     if [ -n "$RESUME_FROM" ] && [ "$SKIP_UNTIL_DONE" = true ]; then
@@ -482,16 +492,16 @@ for testname in "$@" $BRIEFS_LIST; do
         else
             echo "  -> SKIPPED (resume from $RESUME_FROM)"
             RESUMED=$((RESUMED + 1))
-            STATUS["$testbase"]=RESUMED
+            STATUS["$testname"]=RESUMED
             continue
         fi
     fi
 
     # Check if this test was already run (log exists)
-    if ls "$LOG_DIR"/check-${testbase}-*.log >/dev/null 2>&1; then
+    if ls "$LOG_DIR"/check-${testsafe}-*.log >/dev/null 2>&1; then
         echo "  -> SKIPPED (already run)"
         RESUMED=$((RESUMED + 1))
-        STATUS["$testbase"]=RESUMED
+        STATUS["$testname"]=RESUMED
         continue
     fi
 
@@ -503,7 +513,7 @@ for testname in "$@" $BRIEFS_LIST; do
     if should_skip "$testname"; then
         echo "  -> SKIPPED (known hang/unsupported)"
         SKIPPED=$((SKIPPED + 1))
-        STATUS["$testbase"]=SKIPPED
+        STATUS["$testname"]=SKIPPED
         continue
     fi
 
@@ -577,21 +587,21 @@ for testname in "$@" $BRIEFS_LIST; do
     if ! "$MKFS_BRIEFS_PROG" -f "$TEST_DEV" >/dev/null 2>&1; then
         echo "  -> MKFS TEST FAIL"
         MKFS_FAIL=$((MKFS_FAIL + 1))
-        STATUS["$testbase"]=MKFS
+        STATUS["$testname"]=MKFS
         continue
     fi
     if ! "$MKFS_BRIEFS_PROG" -f "$SCRATCH_DEV" >/dev/null 2>&1; then
         echo "  -> MKFS SCRATCH FAIL"
         MKFS_FAIL=$((MKFS_FAIL + 1))
-        STATUS["$testbase"]=MKFS
+        STATUS["$testname"]=MKFS
         continue
     fi
 
     # Mount TEST_DEV; SCRATCH_DEV is mounted by the test itself.
-    if ! $MOUNT_CMD "$TEST_DEV" "$TEST_MNT" 2>&1 | tee "$LOG_DIR/mount-err-${testbase}-${RUN_TIMESTAMP}.log"; then
+    if ! $MOUNT_CMD "$TEST_DEV" "$TEST_MNT" 2>&1 | tee "$LOG_DIR/mount-err-${testsafe}-${RUN_TIMESTAMP}.log"; then
         echo "  -> MOUNT FAIL"
         MOUNT_FAIL=$((MOUNT_FAIL + 1))
-        STATUS["$testbase"]=MOUNT
+        STATUS["$testname"]=MOUNT
         # Try to leave things as clean as possible for the next test.
         force_umount "$TEST_MNT" || true
         force_umount "$SCRATCH_MNT" || true
@@ -607,7 +617,7 @@ for testname in "$@" $BRIEFS_LIST; do
     # D-state on the mount) never dies and the "timeout" runs forever
     # (2026-09-07, generic/013: 300s timeout still alive 65min later).  A KILLed
     # timeout exits 137, handled as HANG below alongside the classic 124.
-    timeout -s KILL "$tsecs" ./check "$testname" 2>&1 | tee "$LOG_DIR/check-${testbase}-${RUN_TIMESTAMP}.log"
+    timeout -s KILL "$tsecs" ./check "$testname" 2>&1 | tee "$LOG_DIR/check-${testsafe}-${RUN_TIMESTAMP}.log"
     status=${PIPESTATUS[0]}
 
     # Clean up mounts before moving on, best effort.
@@ -629,12 +639,12 @@ for testname in "$@" $BRIEFS_LIST; do
     # Optional fsck validation (enabled via FSCK_ENABLED=1).
     # Runs after each test to catch on-disk consistency bugs early.
     if [ "$FSCK_ENABLED" = "1" ] && [ "$status" -ne 124 ] && [ "$status" -ne 137 ]; then
-        if "$FSCK_BRIEFS_PROG" -n "$TEST_DEV" 2>&1 | tee "$LOG_DIR/fsck-${testbase}-${RUN_TIMESTAMP}.log"; then
+        if "$FSCK_BRIEFS_PROG" -n "$TEST_DEV" 2>&1 | tee "$LOG_DIR/fsck-${testsafe}-${RUN_TIMESTAMP}.log"; then
             : # fsck clean
         else
             echo "  -> FSCK WARN"
             FSCK_WARN=$((FSCK_WARN + 1))
-            FSCK_WARN_TESTS+=("$testbase")
+            FSCK_WARN_TESTS+=("$testname")
         fi
     fi
 
@@ -642,44 +652,44 @@ for testname in "$@" $BRIEFS_LIST; do
     if [ "$status" -eq 124 ] || [ "$status" -eq 137 ]; then
         echo "  -> HANG (timeout)"
         HANG=$((HANG + 1))
-        STATUS["$testbase"]=HANG
+        STATUS["$testname"]=HANG
         continue
     fi
 
     # Parse xfstests' own summary lines.  They are more reliable than guessing
     # from result-file existence, and they correctly distinguish a test that
     # passed from one that was entirely not-run.
-    TEST_LOG="$LOG_DIR/check-${testbase}-${RUN_TIMESTAMP}.log"
+    TEST_LOG="$LOG_DIR/check-${testsafe}-${RUN_TIMESTAMP}.log"
     if [ -f "$TEST_LOG" ]; then
         if grep -qE "^Failures: (generic/)?${testbase}(\s|$)" "$TEST_LOG"; then
             echo "  -> FAIL"
             FAIL=$((FAIL + 1))
-            STATUS["$testbase"]=FAIL
+            STATUS["$testname"]=FAIL
         elif grep -qE "^Not run: (generic/)?${testbase}(\s|$)" "$TEST_LOG"; then
             echo "  -> NOT RUN"
             NOTRUN=$((NOTRUN + 1))
-            STATUS["$testbase"]=NOTRUN
+            STATUS["$testname"]=NOTRUN
         elif grep -qE "Passed all [1-9][0-9]* tests" "$TEST_LOG"; then
             echo "  -> PASS"
             PASS=$((PASS + 1))
-            STATUS["$testbase"]=PASS
+            STATUS["$testname"]=PASS
         elif grep -qE "Passed all 0 tests" "$TEST_LOG"; then
             # Test was interrupted or could not run (e.g. mount failure inside
             # ./check itself); count it as a failure, not a pass.
             echo "  -> FAIL (interrupted, 0 tests passed)"
             FAIL=$((FAIL + 1))
-            STATUS["$testbase"]=FAIL
+            STATUS["$testname"]=FAIL
         else
             # Ambiguous result (e.g. ./check aborted before printing a summary).
             echo "  -> UNKNOWN (exit $status)"
             UNKNOWN=$((UNKNOWN + 1))
-            STATUS["$testbase"]=UNKNOWN
+            STATUS["$testname"]=UNKNOWN
         fi
     else
         # No log file - test hung or crashed before completing
         echo "  -> HANG (no output)"
         HANG=$((HANG + 1))
-        STATUS["$testbase"]=HANG
+        STATUS["$testname"]=HANG
     fi
 done
 

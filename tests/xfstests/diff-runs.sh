@@ -26,11 +26,17 @@ done
 ta=$(mktemp); tb=$(mktemp)
 trap 'rm -f "$ta" "$tb"' EXIT
 
-# Pull the "NNN CATEGORY" lines from the per-test status section.  Plain sort
-# (bytewise) matches numeric order for the zero-padded test numbers and is
-# what join expects on its join field.
-sed -n '/^# Per-test status/,$p' "$old" | grep -E '^[0-9]+ ' | sort > "$ta"
-sed -n '/^# Per-test status/,$p' "$new" | grep -E '^[0-9]+ ' | sort > "$tb"
+# Pull the "NNN CATEGORY" (pre-briefs-sweep archives) or "fstype/NNN CATEGORY"
+# (current run-suite keys on the full test name so briefs/001 and generic/001
+# stay distinct) lines from the per-test status section, normalizing bare
+# numbers to generic/ (only generic existed when archives were number-only).
+# Bytewise sort matches the join field.
+extract() {
+    sed -n '/^# Per-test status/,$p' "$1" | grep -E '^([0-9]+|[a-z]+/[0-9]+) ' | \
+        awk '{ if ($1 ~ /\//) print; else print "generic/" $1, $2 }' | sort
+}
+extract "$old" > "$ta"
+extract "$new" > "$tb"
 
 echo "=== status changes: $old -> $new ==="
 join -a1 -a2 -e NONE -o '0 1.2 2.2' "$ta" "$tb" | \
