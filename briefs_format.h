@@ -201,7 +201,12 @@ void briefs_crc32c_init(void);
 /* Journal block header (16 bytes) */
 struct journal_block_header {
 	__le32 magic;         /* JOURNAL_MAGIC */
-	__le32 block_seq;     /* monotonically increasing */
+	/* monotonically increasing within a journal lifetime; restarts
+	 * per mount session.  No consumer validates it today (replay logs
+	 * it only); a stale-block detector would first need cross-session
+	 * seeding.
+	 */
+	__le32 block_seq;
 	__le32 record_count;  /* number of records in this block */
 	__le32 reserved;
 };

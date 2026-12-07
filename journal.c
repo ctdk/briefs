@@ -399,15 +399,19 @@ static void journal_advance_write_pos_locked(struct briefs_journal *j)
  * journal_begin_block_locked - reset the current block buffer for reuse.
  *
  * @bump_seq advances block_seq for a reused block.  Journal init passes false:
- * its freshly kzalloc'd header starts at seq 0.
+ * its freshly kzalloc'd header starts at seq 0.  The previous header's seq
+ * must be read BEFORE the memset below zeroes it, or every bump reads 0 and
+ * the whole volume carries block_seq == 1 on disk (the on-disk field is
+ * documented as monotonically increasing per ring block).
  */
 static void journal_begin_block_locked(struct briefs_journal *j, bool bump_seq)
 {
+	u32 prev_seq = le32_to_cpu(j->cur_hdr->block_seq);
+
 	memset(j->cur_block, 0, JOURNAL_BLOCK_SIZE);
 	j->cur_hdr->magic = cpu_to_le32(JOURNAL_MAGIC);
 	if (bump_seq)
-		j->cur_hdr->block_seq =
-			cpu_to_le32(le32_to_cpu(j->cur_hdr->block_seq) + 1);
+		j->cur_hdr->block_seq = cpu_to_le32(prev_seq + 1);
 	j->write_offset = sizeof(struct journal_block_header);
 	j->dirty = false;
 }

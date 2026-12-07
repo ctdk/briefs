@@ -1056,9 +1056,13 @@ static int journal_apply_block(struct super_block *sb, struct buffer_head *bh,
 	bool legacy_checksum_warned = false;
 
 	/*
-	 * 392 evidence pass: per-block, unconditional.  block_seq must increase
-	 * monotonically around the window; a stale (previous-lap) block breaks
-	 * the sequence.
+	 * Evidence pass: per-block, unconditional.  block_seq is
+	 * INFORMATIONAL here -- replay does not validate it (a window can
+	 * legitimately mix blocks written by different mount sessions,
+	 * whose per-session sequences restart; see
+	 * journal_begin_block_locked).  A future stale-block detector would
+	 * need cross-session seeding of the counter before it can reject
+	 * on sequence grounds.
 	 */
 	pr_debug("briefs: replay %s block=%llu seq=%u recs=%u\n",
 		 pass, (unsigned long long)block,
