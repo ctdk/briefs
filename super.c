@@ -464,6 +464,23 @@ int briefs_fill_super(struct super_block *sb, struct fs_context *fc) {
 		goto out_release;
 	}
 	/*
+	 * Geometry pin: this driver hardcodes 4096/512 (sb_set_blocksize
+	 * and BRIEFS_INODE_SIZE) and never reads these superblock fields,
+	 * while the Go tools compute the inode-table layout from them -- an
+	 * image carrying other values would pass both gates and leave the
+	 * two sides silently disagreeing about where every inode lives
+	 * (2026-12-06 audit).  mkfs never writes anything else; refuse
+	 * here rather than misaddress the table.
+	 */
+	if (le64_to_cpu(bsb->block_size) != BRIEFS_BLOCK_SIZE ||
+	    le64_to_cpu(bsb->inode_size) != BRIEFS_INODE_SIZE) {
+		pr_err("briefs: unsupported geometry: block_size %llu, inode_size %llu (must be %d/%d)\n",
+		       le64_to_cpu(bsb->block_size), le64_to_cpu(bsb->inode_size),
+		       BRIEFS_BLOCK_SIZE, BRIEFS_INODE_SIZE);
+		ret = -EINVAL;
+		goto out_release;
+	}
+	/*
 	 * Feature gate (clean break).  BTREE is the v0.9.0 base; DATA_START
 	 * and ITABLE2 are the resize-campaign bits (resize-tool-plan.md):
 	 * set only by the offline resize tool, together with their
