@@ -1008,19 +1008,24 @@ static int briefs_journal_retire_locked(struct briefs_journal *j,
 	 * Force the checkpoint block to disk before the superblock records the
 	 * new log boundaries below, so recovery never sees a superblock whose
 	 * checkpoint_seq / log_end run past an unwritten checkpoint block.
-	 * briefs_journal_write_block() only marks it dirty.
+	 * briefs_journal_write_block() only marks it dirty.  A read failure
+	 * here must abort the retire: falling through would persist the new
+	 * boundaries anyway and void the exact guarantee this sync exists for.
 	 */
 	cpbh = sb_bread(j->vfs_sb, j->checkpoint_block);
-	if (cpbh) {
-		if (buffer_dirty(cpbh)) {
-			if (briefs_sync_dirty_buffer(cpbh, j->vfs_sb,
-						      "checkpoint block sync")) {
-				brelse(cpbh);
-				return -EIO;
-			}
-		}
-		brelse(cpbh);
+	if (!cpbh) {
+		pr_err("briefs: retire: checkpoint block %llu unreadable\n",
+		       (unsigned long long)j->checkpoint_block);
+		return -EIO;
 	}
+	if (buffer_dirty(cpbh)) {
+		if (briefs_sync_dirty_buffer(cpbh, j->vfs_sb,
+					      "checkpoint block sync")) {
+			brelse(cpbh);
+			return -EIO;
+		}
+	}
+	brelse(cpbh);
 
 	pr_debug("briefs: checkpoint written (seq=%llu, records=%u, log_end=%llu)\n",
 		j->checkpoint_seq, cp.record_count, retire_pos);
