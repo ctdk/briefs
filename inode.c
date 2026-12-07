@@ -751,8 +751,15 @@ struct inode *briefs_new_inode(struct mnt_idmap *idmap, struct inode *dir,
 	if (ret)
 		goto fail_iget;
 
-	/* Persist the on-disk inode */
-	ret = briefs_persist_disk_inode(dir->i_sb, ino, &binfo->disk_inode, false, briefs_i(dir));
+	/* Persist the on-disk inode.  The stamper is the NEW inode's own
+	 * binfo (the lineage being persisted): stamping with the parent's
+	 * counter put the parent's (large) sequence into this slot while
+	 * the new inode's own counter was still 0, so every journal record
+	 * for it stamped 1,2,3... was "older than the slot" and refused at
+	 * replay -- an fsync'd create/mkdir/symlink/link could lose its
+	 * durable state (2026-12-06 audit, the 455 family).
+	 */
+	ret = briefs_persist_disk_inode(dir->i_sb, ino, &binfo->disk_inode, false, binfo);
 	if (ret)
 		goto fail_iget;
 

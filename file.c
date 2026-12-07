@@ -1465,9 +1465,13 @@ int briefs_symlink(struct mnt_idmap *idmap, struct inode *dir,
 		binfo->disk_inode.flags |= InodeFlagInlineData;
 		inode->i_blocks = 0;
 
-		/* Persist updated inode with inline target */
+		/* Persist updated inode with inline target.  Stamper = the
+		 * symlink's own binfo (see the new-inode persist comment in
+		 * briefs_new_inode; the parent's counter here had the same
+		 * refuse-every-record-at-replay effect).
+		 */
 		if (briefs_persist_disk_inode(dir->i_sb, inode->i_ino,
-					      &binfo->disk_inode, false, briefs_i(dir)))
+					      &binfo->disk_inode, false, binfo))
 			pr_warn_ratelimited("briefs: inode %lu persist failed\n",
 					    (unsigned long)inode->i_ino);
 	} else if (len > BRIEFS_INODE_INLINE_DATA_SIZE) {
@@ -1521,9 +1525,11 @@ int briefs_symlink(struct mnt_idmap *idmap, struct inode *dir,
 		briefs_i(inode)->disk_inode.num_extents_inline = 1;
 		memcpy(&briefs_i(inode)->disk_inode.inline_extents[0], &ext, sizeof(ext));
 
-		/* Persist updated inode with extent */
+		/* Persist updated inode with extent.  Stamper = own binfo
+		 * (same fix as the inline arm above).
+		 */
 		if (briefs_persist_disk_inode(dir->i_sb, inode->i_ino,
-					      &briefs_i(inode)->disk_inode, false, briefs_i(dir)))
+					      &briefs_i(inode)->disk_inode, false, briefs_i(inode)))
 			pr_warn_ratelimited("briefs: inode %lu persist failed\n",
 					    (unsigned long)inode->i_ino);
 	}

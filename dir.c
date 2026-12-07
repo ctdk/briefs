@@ -568,7 +568,7 @@ static void briefs_unwind_new_entry(struct inode *dir, struct dentry *new_dentry
 				new_dentry->d_name.len);
 	briefs_journal_dir_del(bsi->journal, dir->i_ino, new_dentry);
 	if (briefs_persist_disk_inode(dir->i_sb, inode->i_ino,
-				      &binfo->disk_inode, false, briefs_i(dir)))
+				      &binfo->disk_inode, false, binfo))
 		pr_warn_ratelimited("briefs: inode %lu persist failed\n",
 				    (unsigned long)inode->i_ino);
 }
@@ -639,7 +639,7 @@ int briefs_link(struct dentry *old_dentry, struct inode *dir,
 		binfo->disk_inode.nlinks = inode->i_nlink;
 		ret = briefs_persist_disk_inode(dir->i_sb, inode->i_ino,
 					&binfo->disk_inode, false,
-					briefs_i(dir));
+					binfo);
 		if (ret) {
 			pr_err("briefs: link failed to persist target inode: %d\n", ret);
 			briefs_unwind_new_entry(dir, new_dentry, inode, bsi);
