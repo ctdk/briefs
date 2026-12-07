@@ -61,12 +61,16 @@ static int trie_iter_note_visit(struct trie_iter *iter, u64 ref);
 
 /*
  * Initialize a deferred free list. Must be freed with trie_free_list_destroy.
+ * On allocation failure the list starts with cap 0 (refs NULL, count 0): the
+ * first trie_free_list_add takes the grow path, whose new_cap floor of 64
+ * re-attempts the allocation -- and if that also fails, add() degrades to
+ * its existing -ENOMEM warn-and-leak path instead of dereferencing NULL.
  */
 void trie_free_list_init(struct trie_free_list *list)
 {
 	list->refs = kmalloc(64 * sizeof(u64), GFP_NOFS);
 	list->count = 0;
-	list->cap = 64;
+	list->cap = list->refs ? 64 : 0;
 }
 
 /*
@@ -77,7 +81,7 @@ void trie_free_list_init(struct trie_free_list *list)
 int trie_free_list_add(struct trie_free_list *list, u64 ref)
 {
 	if (list->count >= list->cap) {
-		int new_cap = list->cap * 2;
+		int new_cap = list->cap ? list->cap * 2 : 64;
 		u64 *new_refs = krealloc(list->refs, new_cap * sizeof(u64), GFP_NOFS);
 		if (!new_refs) {
 			pr_warn_ratelimited("briefs: trie free list OOM, some nodes may leak\n");
@@ -1487,6 +1491,8 @@ int briefs_trie_remove(struct super_block *sb, struct briefs_inode *di,
 	int ret;
 
 	ancestry = kcalloc(TRIE_ANCESTRY_LIMIT, sizeof(u64), GFP_NOFS);
+	if (!ancestry)
+		return -ENOMEM;
 	ret = 0;
 
 	if (TRIE_REF_IS_NULL(di->dir_trie_root)) {
