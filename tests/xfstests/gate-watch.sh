@@ -46,6 +46,13 @@ vm_ip() {
 
 stale_polls=0
 wedge_confirmed=0
+# The frozen-log detector: a gate whose suite log has not grown in 3
+# polls is wedged EVEN IF the VM pings fine (the 2026-12-07 soft lockup:
+# CPU0 spun on a writeback spinlock for 21 hours; network stayed up, the
+# gate process stayed alive in a blocked umount, and the ping-only wedge
+# signature never fired -- the watcher sat silent for a day).
+last_size=$(stat -c %s "$LOG" 2>/dev/null || echo 0)
+frozen_polls=0
 while true; do
     sleep "$POLL"
 
@@ -54,6 +61,24 @@ while true; do
         echo "GATE-COMPLETE: summary follows"
         grep -E '^  (PASS|FAIL|NOT RUN|SKIPPED|HANG|MKFS FAIL|MOUNT FAIL|UNKNOWN|FSCK WARN|RESUMED):' "$LOG"
         exit 0
+    fi
+
+    # 2. Frozen log: no growth for 3 polls = wedged regardless of
+    #    ping state.  Wedge-capture first (it works either way), then
+    #    report; recovery stays manual.
+    size=$(stat -c %s "$LOG" 2>/dev/null || echo 0)
+    if [ "$size" = "$last_size" ]; then
+        frozen_polls=$((frozen_polls + 1))
+    else
+        frozen_polls=0
+    fi
+    last_size=$size
+    if [ "$frozen_polls" -ge 3 ]; then
+        echo "GATE-FROZEN: suite log unchanged $frozen_polls polls (ping $(timeout 3 ping -c1 -W2 "$(vm_ip)" >/dev/null 2>&1 && echo alive || echo DEAD), guest $(virsh domstate "$VM" 2>/dev/null)); capturing"
+        CAPDIR="$HOME/src/briefs-notes/wedge-capture-$(date +%Y%m%d-%H%M%S)"
+        sudo bash "$SCRIPT_DIR/wedge-capture.sh" --vm "$VM" --dir "$CAPDIR" --log "$LOG" \
+            && echo "GATE-FROZEN: captured to $CAPDIR; RECOVERY IS MANUAL"
+        exit 1
     fi
 
     # 2. VM network reachability (the wedge family's signature).
