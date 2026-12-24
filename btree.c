@@ -654,6 +654,80 @@ static void btree_absorb_split(struct briefs_extent_btree_node *parent,
 	btree_commit_node(parent_bh, sb, di);
 }
 
+/*
+ * Split a full node's contents in place: @left keeps the lower half and
+ * @right (at @right_block) receives the upper half.  Returns the separator
+ * to absorb into the parent.  This is ONLY content movement; callers retain
+ * allocation, journaling, dirty/commit ordering, parent absorption, and root
+ * publication (2026-12-24 cleanup audit).
+ *
+ * The internal-arm separator is read before zeroing the vacated tail, which
+ * contains the median separator.  The leaf separator comes from the sibling's
+ * first copied extent.  @left is full on entry, so both halves are nonempty.
+ */
+static u64 btree_split_node_content(struct briefs_extent_btree_node *left,
+				    struct briefs_extent_btree_node *right,
+				    u64 right_block)
+{
+	u64 separator;
+	int n = le16_to_cpu(left->hdr.num_keys), mid, move;
+
+	right->hdr.magic = cpu_to_le32(BRIEFS_BTREE_MAGIC);
+	right->hdr.level = left->hdr.level;
+
+	if (btree_node_is_leaf(left)) {
+		mid = BRIEFS_BTREE_LEAF_FANOUT / 2;	/* 63 */
+		move = n - mid;
+
+		right->hdr.flags = cpu_to_le32(BRIEFS_BTREE_LEAF);
+		right->hdr.num_keys = cpu_to_le16(move);
+		right->hdr.next_leaf = left->hdr.next_leaf;
+		memcpy(right->u.leaf.extents, &left->u.leaf.extents[mid],
+		       (size_t)move * sizeof(left->u.leaf.extents[0]));
+		if (move < BRIEFS_BTREE_LEAF_FANOUT)
+			memset(&right->u.leaf.extents[move], 0,
+			       (BRIEFS_BTREE_LEAF_FANOUT - move) *
+			       sizeof(left->u.leaf.extents[0]));
+
+		left->hdr.num_keys = cpu_to_le16(mid);
+		if (mid < BRIEFS_BTREE_LEAF_FANOUT)
+			memset(&left->u.leaf.extents[mid], 0,
+			       (BRIEFS_BTREE_LEAF_FANOUT - mid) *
+			       sizeof(left->u.leaf.extents[0]));
+		left->hdr.next_leaf = cpu_to_le64(right_block);
+		separator = le64_to_cpu(right->u.leaf.extents[0].offset);
+	} else {
+		/* Internal split: push the median separator up. With 253 keys
+		 * (idx[0..252], 254 children), median index = 126. Left keeps
+		 * idx[0..125] + trailing = idx[126].child; right gets idx[127..252]
+		 * reindexed + the old trailing_child; idx[126].high_key is pushed.
+		 */
+		mid = BRIEFS_BTREE_IDX_KEYS / 2;	/* 126 */
+		move = n - mid - 1;
+
+		right->hdr.flags = cpu_to_le32(0);
+		right->hdr.num_keys = cpu_to_le16(move);
+		right->hdr.next_leaf = cpu_to_le64(0);
+		memcpy(right->u.internal.idx, &left->u.internal.idx[mid + 1],
+		       (size_t)move * sizeof(left->u.internal.idx[0]));
+		right->u.internal.trailing_child = left->u.internal.trailing_child;
+		if (move < BRIEFS_BTREE_IDX_KEYS)
+			memset(&right->u.internal.idx[move], 0,
+			       (BRIEFS_BTREE_IDX_KEYS - move) *
+			       sizeof(left->u.internal.idx[0]));
+
+		left->u.internal.trailing_child = left->u.internal.idx[mid].child;
+		/* Save the median separator before the tail is zeroed below. */
+		separator = le64_to_cpu(left->u.internal.idx[mid].high_key);
+		left->hdr.num_keys = cpu_to_le16(mid);
+		if (mid < BRIEFS_BTREE_IDX_KEYS)
+			memset(&left->u.internal.idx[mid], 0,
+			       (BRIEFS_BTREE_IDX_KEYS - mid) *
+			       sizeof(left->u.internal.idx[0]));
+	}
+	return separator;
+}
+
 /* If the child at position @p of @parent is full, split it and absorb the
  * separator into @parent (which is guaranteed non-full). Returns 0, or -ENOSPC
  * if the sibling block could not be allocated (in which case nothing is
@@ -670,7 +744,7 @@ static int btree_maybe_split_child(struct super_block *sb,
 	struct briefs_extent_btree_node *child, *sib;
 	u64 sib_block, rel, sep;
 	bool is_leaf;
-	int child_n, mid, move;
+	int child_n;
 
 	child_block = (p < num_keys)
 		? le64_to_cpu(parent->u.internal.idx[p].child)
@@ -709,85 +783,15 @@ static int btree_maybe_split_child(struct super_block *sb,
 	}
 	sib = (struct briefs_extent_btree_node *)sib_bh->b_data;
 
-	if (is_leaf) {
-		/* Split 126 into 63 + 63. */
-		mid = BRIEFS_BTREE_LEAF_FANOUT / 2;	/* 63 */
-		move = child_n - mid;			/* 63 */
+	sep = btree_split_node_content(child, sib, sib_block);
 
-		/* Right half -> sibling. */
-		sib->hdr.magic = cpu_to_le32(BRIEFS_BTREE_MAGIC);
-		sib->hdr.flags = cpu_to_le32(BRIEFS_BTREE_LEAF);
-		sib->hdr.level = child->hdr.level;
-		sib->hdr.num_keys = cpu_to_le16(move);
-		sib->hdr.next_leaf = child->hdr.next_leaf;
-		memcpy(sib->u.leaf.extents, &child->u.leaf.extents[mid],
-		       (size_t)move * sizeof(child->u.leaf.extents[0]));
-		/* Zero the unused tail of the sibling (indices move to BRIEFS_BTREE_LEAF_FANOUT-1) */
-		if (move < BRIEFS_BTREE_LEAF_FANOUT) {
-			memset(&sib->u.leaf.extents[move], 0,
-			       (BRIEFS_BTREE_LEAF_FANOUT - move) * sizeof(child->u.leaf.extents[0]));
-		}
+	btree_commit_node(child_bh, sb, di);
+	btree_commit_node(sib_bh, sb, di);
 
-		/* Left half stays in place (just truncate the count + link). */
-		child->hdr.num_keys = cpu_to_le16(mid);
-		/* Zero the unused tail of the child (indices mid to BRIEFS_BTREE_LEAF_FANOUT-1) */
-		if (mid < BRIEFS_BTREE_LEAF_FANOUT) {
-			memset(&child->u.leaf.extents[mid], 0,
-			       (BRIEFS_BTREE_LEAF_FANOUT - mid) * sizeof(child->u.leaf.extents[0]));
-		}
-		child->hdr.next_leaf = cpu_to_le64(sib_block);
+	briefs_journal_extent_alloc(bsi->journal, di->inode_number,
+				    0, sib_block, 1, -1);
 
-		btree_commit_node(child_bh, sb, di);
-		btree_commit_node(sib_bh, sb, di);
-
-		briefs_journal_extent_alloc(bsi->journal, di->inode_number,
-					    0, sib_block, 1, -1);
-
-		btree_absorb_split(parent, parent_bh, p, sib_block,
-				   le64_to_cpu(sib->u.leaf.extents[0].offset),
-				   sb, di);
-	} else {
-		/* Internal split: push the median separator up. With 253 keys
-		 * (idx[0..252], 254 children), median index = 126. Left keeps
-		 * idx[0..125] + trailing = idx[126].child; right gets idx[127..252]
-		 * reindexed + the old trailing_child; idx[126].high_key is pushed. */
-		mid = BRIEFS_BTREE_IDX_KEYS / 2;	/* 126 */
-		move = child_n - mid - 1;		/* 126 */
-
-		sib->hdr.magic = cpu_to_le32(BRIEFS_BTREE_MAGIC);
-		sib->hdr.flags = cpu_to_le32(0);
-		sib->hdr.level = child->hdr.level;
-		sib->hdr.num_keys = cpu_to_le16(move);
-		sib->hdr.next_leaf = cpu_to_le64(0);
-		memcpy(sib->u.internal.idx, &child->u.internal.idx[mid + 1],
-		       (size_t)move * sizeof(child->u.internal.idx[0]));
-		sib->u.internal.trailing_child = child->u.internal.trailing_child;
-		/* Zero the unused tail of the sibling (indices move to BRIEFS_BTREE_IDX_KEYS-1) */
-		if (move < BRIEFS_BTREE_IDX_KEYS) {
-			memset(&sib->u.internal.idx[move], 0,
-			       (BRIEFS_BTREE_IDX_KEYS - move) * sizeof(child->u.internal.idx[0]));
-		}
-
-		/* Left half: truncate to idx[0..mid-1], trailing = old idx[mid].child. */
-		child->u.internal.trailing_child =
-			child->u.internal.idx[mid].child;
-		/* Save the median separator before the tail is zeroed below. */
-		sep = le64_to_cpu(child->u.internal.idx[mid].high_key);
-		child->hdr.num_keys = cpu_to_le16(mid);
-		/* Zero the unused tail of the child (indices mid to BRIEFS_BTREE_IDX_KEYS-1) */
-		if (mid < BRIEFS_BTREE_IDX_KEYS) {
-			memset(&child->u.internal.idx[mid], 0,
-			       (BRIEFS_BTREE_IDX_KEYS - mid) * sizeof(child->u.internal.idx[0]));
-		}
-
-		btree_commit_node(child_bh, sb, di);
-		btree_commit_node(sib_bh, sb, di);
-
-		briefs_journal_extent_alloc(bsi->journal, di->inode_number,
-					    0, sib_block, 1, -1);
-
-		btree_absorb_split(parent, parent_bh, p, sib_block, sep, sb, di);
-	}
+	btree_absorb_split(parent, parent_bh, p, sib_block, sep, sb, di);
 
 	brelse(sib_bh);
 	brelse(child_bh);
@@ -956,7 +960,7 @@ static int btree_ensure_root_room(struct super_block *sb, struct briefs_inode *d
 	u64 root_block = di->extent_inline_base, sib_block, newroot_block, rel, rel2;
 	u64 separator;
 	bool is_leaf;
-	int n, mid, move;
+	int n;
 
 	root = btree_read_node(sb, root_block, true, true, &root_bh);
 	if (!root)
@@ -1002,60 +1006,7 @@ static int btree_ensure_root_room(struct super_block *sb, struct briefs_inode *d
 	sib = (struct briefs_extent_btree_node *)sib_bh->b_data;
 	newroot = (struct briefs_extent_btree_node *)newroot_bh->b_data;
 
-	if (is_leaf) {
-		mid = BRIEFS_BTREE_LEAF_FANOUT / 2;	/* 63 */
-		move = n - mid;				/* 63 */
-
-		sib->hdr.magic = cpu_to_le32(BRIEFS_BTREE_MAGIC);
-		sib->hdr.flags = cpu_to_le32(BRIEFS_BTREE_LEAF);
-		sib->hdr.level = root->hdr.level;
-		sib->hdr.num_keys = cpu_to_le16(move);
-		sib->hdr.next_leaf = root->hdr.next_leaf;
-		memcpy(sib->u.leaf.extents, &root->u.leaf.extents[mid],
-		       (size_t)move * sizeof(root->u.leaf.extents[0]));
-		/* Zero the unused tail of the sibling */
-		if (move < BRIEFS_BTREE_LEAF_FANOUT) {
-			memset(&sib->u.leaf.extents[move], 0,
-			       (BRIEFS_BTREE_LEAF_FANOUT - move) * sizeof(root->u.leaf.extents[0]));
-		}
-
-		root->hdr.num_keys = cpu_to_le16(mid);
-		/* Zero the unused tail of the root */
-		if (mid < BRIEFS_BTREE_LEAF_FANOUT) {
-			memset(&root->u.leaf.extents[mid], 0,
-			       (BRIEFS_BTREE_LEAF_FANOUT - mid) * sizeof(root->u.leaf.extents[0]));
-		}
-		root->hdr.next_leaf = cpu_to_le64(sib_block);
-
-		separator = le64_to_cpu(sib->u.leaf.extents[0].offset);
-	} else {
-		mid = BRIEFS_BTREE_IDX_KEYS / 2;	/* 126 */
-		move = n - mid - 1;			/* 126 */
-
-		sib->hdr.magic = cpu_to_le32(BRIEFS_BTREE_MAGIC);
-		sib->hdr.flags = cpu_to_le32(0);
-		sib->hdr.level = root->hdr.level;
-		sib->hdr.num_keys = cpu_to_le16(move);
-		sib->hdr.next_leaf = cpu_to_le64(0);
-		memcpy(sib->u.internal.idx, &root->u.internal.idx[mid + 1],
-		       (size_t)move * sizeof(root->u.internal.idx[0]));
-		sib->u.internal.trailing_child = root->u.internal.trailing_child;
-		/* Zero the unused tail of the sibling */
-		if (move < BRIEFS_BTREE_IDX_KEYS) {
-			memset(&sib->u.internal.idx[move], 0,
-			       (BRIEFS_BTREE_IDX_KEYS - move) * sizeof(root->u.internal.idx[0]));
-		}
-
-		root->u.internal.trailing_child = root->u.internal.idx[mid].child;
-		/* Save the median separator before the tail is zeroed below. */
-		separator = le64_to_cpu(root->u.internal.idx[mid].high_key);
-		root->hdr.num_keys = cpu_to_le16(mid);
-		/* Zero the unused tail of the root */
-		if (mid < BRIEFS_BTREE_IDX_KEYS) {
-			memset(&root->u.internal.idx[mid], 0,
-			       (BRIEFS_BTREE_IDX_KEYS - mid) * sizeof(root->u.internal.idx[0]));
-		}
-	}
+	separator = btree_split_node_content(root, sib, sib_block);
 
 	btree_commit_node(root_bh, sb, di);
 	btree_commit_node(sib_bh, sb, di);
