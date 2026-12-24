@@ -121,54 +121,51 @@ static ssize_t block_size_show(struct kobject *kobj, struct kobj_attribute *attr
 	return sprintf(buf, "%llu\n", le64_to_cpu(s->block_size));
 }
 
+/*
+ * One locked allocator-count reader for the four attributes: the live
+ * count is read under the pool's lock (mirror briefs_statfs), not from
+ * the stale cached sb fields (2026-12-24 audit: the lock/read/unlock/
+ * print stanza had quadruplicated).
+ */
+static ssize_t alloc_count_show(struct kobject *kobj, struct kobj_attribute *attr,
+				char *buf, bool inodes, bool free)
+{
+	struct briefs_sb_info *bsi = briefs_kobj_to_bsi(kobj);
+	struct briefs_alloc *alloc = inodes ? &bsi->inode_alloc : &bsi->alloc;
+	u64 v;
+
+	mutex_lock(&alloc->lock);
+	v = free ? alloc->free_count : alloc->block_count;
+	mutex_unlock(&alloc->lock);
+	return sprintf(buf, "%llu\n", v);
+}
+
 static ssize_t total_blocks_show(struct kobject *kobj,
 				 struct kobj_attribute *attr, char *buf)
 {
-	struct briefs_sb_info *bsi = briefs_kobj_to_bsi(kobj);
-	u64 total;
-
-	mutex_lock(&bsi->alloc.lock);
-	total = bsi->alloc.block_count;
-	mutex_unlock(&bsi->alloc.lock);
-	return sprintf(buf, "%llu\n", total);
+	return alloc_count_show(kobj, attr, buf, false, false);
 }
 
+/*
+ * Authoritative live free count from the allocator, not the stale cached
+ * bsi->free_data_blocks.
+ */
 static ssize_t free_blocks_show(struct kobject *kobj,
 				struct kobj_attribute *attr, char *buf)
 {
-	struct briefs_sb_info *bsi = briefs_kobj_to_bsi(kobj);
-	u64 free;
-
-	/* Authoritative live count from the allocator (mirror briefs_statfs),
-	 * not the stale cached bsi->free_data_blocks. */
-	mutex_lock(&bsi->alloc.lock);
-	free = bsi->alloc.free_count;
-	mutex_unlock(&bsi->alloc.lock);
-	return sprintf(buf, "%llu\n", free);
+	return alloc_count_show(kobj, attr, buf, false, true);
 }
 
 static ssize_t total_inodes_show(struct kobject *kobj,
 				 struct kobj_attribute *attr, char *buf)
 {
-	struct briefs_sb_info *bsi = briefs_kobj_to_bsi(kobj);
-	u64 total;
-
-	mutex_lock(&bsi->inode_alloc.lock);
-	total = bsi->inode_alloc.block_count;
-	mutex_unlock(&bsi->inode_alloc.lock);
-	return sprintf(buf, "%llu\n", total);
+	return alloc_count_show(kobj, attr, buf, true, false);
 }
 
 static ssize_t free_inodes_show(struct kobject *kobj,
 				struct kobj_attribute *attr, char *buf)
 {
-	struct briefs_sb_info *bsi = briefs_kobj_to_bsi(kobj);
-	u64 free;
-
-	mutex_lock(&bsi->inode_alloc.lock);
-	free = bsi->inode_alloc.free_count;
-	mutex_unlock(&bsi->inode_alloc.lock);
-	return sprintf(buf, "%llu\n", free);
+	return alloc_count_show(kobj, attr, buf, true, true);
 }
 
 static ssize_t feature_incompat_show(struct kobject *kobj,
