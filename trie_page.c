@@ -168,6 +168,50 @@ static inline struct briefs_trie_node *trie_slot_at(void *page_base, u64 slot)
 }
 
 /*
+ * Decode and validate a node reference into a block number and slot:
+ * non-null, slot in range, and block inside the device.  A stale/corrupt
+ * trie ref can decode to a block past the device end; sb_bread() of such
+ * a block busy-loops unkillably (grow_buffers returns NULL, __bread_gfp
+ * retries forever with no signal-check point), so reject it here instead
+ * of looping the whole box into an unkillable wedge.
+ */
+static int trie_decode_ref(struct super_block *sb, u64 node_ref,
+			   u64 *block, u64 *slot)
+{
+	if (TRIE_REF_IS_NULL(node_ref))
+		return -EINVAL;
+	*block = TRIE_REF_BLOCK(node_ref);
+	*slot = TRIE_REF_SLOT(node_ref);
+	if (*slot >= TRIE_SLOTS_PER_BLOCK)
+		return -EINVAL;
+	if (!briefs_block_in_range(sb, *block))
+		return -EIO;
+	return 0;
+}
+
+/*
+ * Wire an acquired buffer head to the caller's page/node pointers and
+ * validate the page magic, releasing the buffer on a bad image.  The
+ * read and writable loaders share this (2026-12-24 audit: the two
+ * validation copies had already drifted once).
+ */
+static int trie_wire_page(struct buffer_head *bh, u64 block, u64 slot,
+			  struct briefs_trie_page **page,
+			  struct briefs_trie_node **node)
+{
+	*page = (struct briefs_trie_page *)bh->b_data;
+	*node = trie_slot_at(bh->b_data, slot);
+
+	if (trie_page_magic(*page) != BRIEFS_TRIE_PAGE_MAGIC) {
+		pr_err("briefs: trie page %llu has bad magic 0x%08x\n",
+		       block, trie_page_magic(*page));
+		brelse(bh);
+		return -EIO;
+	}
+	return 0;
+}
+
+/*
  * Read a node by reference.  Returns the buffer head (caller must brelse),
  * with *page and *node set to pointers into the mapped buffer.
  */
@@ -177,37 +221,18 @@ struct buffer_head *briefs_trie_read_page(struct super_block *sb, u64 node_ref,
 {
 	struct buffer_head *bh;
 	u64 block, slot;
+	int ret;
 
-	if (TRIE_REF_IS_NULL(node_ref))
-		return ERR_PTR(-EINVAL);
-
-	block = TRIE_REF_BLOCK(node_ref);
-	slot = TRIE_REF_SLOT(node_ref);
-	if (slot >= TRIE_SLOTS_PER_BLOCK)
-		return ERR_PTR(-EINVAL);
-
-	/* A stale/corrupt trie ref can decode to a block past the device end.
-	 * sb_bread() of such a block busy-loops unkillably (grow_buffers returns
-	 * NULL, __bread_gfp retries forever with no signal-check point), so reject
-	 * it here instead of looping the whole box into an unkillable wedge.
-	 */
-	if (!briefs_block_in_range(sb, block))
-		return ERR_PTR(-EIO);
+	ret = trie_decode_ref(sb, node_ref, &block, &slot);
+	if (ret)
+		return ERR_PTR(ret);
 
 	bh = sb_bread(sb, block);
 	if (!bh)
 		return ERR_PTR(-EIO);
 
-	*page = (struct briefs_trie_page *)bh->b_data;
-	*node = trie_slot_at(bh->b_data, slot);
-
-	if (trie_page_magic(*page) != BRIEFS_TRIE_PAGE_MAGIC) {
-		pr_err("briefs: trie page %llu has bad magic 0x%08x\n",
-		       block, trie_page_magic(*page));
-		brelse(bh);
+	if (trie_wire_page(bh, block, slot, page, node))
 		return ERR_PTR(-EIO);
-	}
-
 	return bh;
 }
 
@@ -220,17 +245,11 @@ struct buffer_head *briefs_trie_get_page(struct super_block *sb, u64 node_ref,
 {
 	struct buffer_head *bh;
 	u64 block, slot;
+	int ret;
 
-	if (TRIE_REF_IS_NULL(node_ref))
-		return ERR_PTR(-EINVAL);
-
-	block = TRIE_REF_BLOCK(node_ref);
-	slot = TRIE_REF_SLOT(node_ref);
-	if (slot >= TRIE_SLOTS_PER_BLOCK)
-		return ERR_PTR(-EINVAL);
-
-	if (!briefs_block_in_range(sb, block))
-		return ERR_PTR(-EIO);
+	ret = trie_decode_ref(sb, node_ref, &block, &slot);
+	if (ret)
+		return ERR_PTR(ret);
 
 	bh = sb_getblk(sb, block);
 	if (!bh)
@@ -240,16 +259,8 @@ struct buffer_head *briefs_trie_get_page(struct super_block *sb, u64 node_ref,
 		set_buffer_mapped(bh);
 	}
 
-	*page = (struct briefs_trie_page *)bh->b_data;
-	*node = trie_slot_at(bh->b_data, slot);
-
-	if (trie_page_magic(*page) != BRIEFS_TRIE_PAGE_MAGIC) {
-		pr_err("briefs: trie page %llu has bad magic 0x%08x\n",
-		       block, trie_page_magic(*page));
-		brelse(bh);
+	if (trie_wire_page(bh, block, slot, page, node))
 		return ERR_PTR(-EIO);
-	}
-
 	return bh;
 }
 
