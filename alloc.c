@@ -53,13 +53,47 @@ int briefs_alloc_init(struct briefs_alloc *alloc, struct super_block *sb,
 /*
  * Initialize allocator from an explicit on-disk pool block offset.
  */
+/*
+ * alloc_read_level - load one allocator-pyramid level from disk into
+ * @dst: @words little-endian u64s starting at absolute block @start,
+ * the last block clipped to the remaining words.  The caller owns the
+ * shared array cleanup on failure.  Single source for the L0/L1/L2
+ * load loops (2026-12-24 audit: they had triplicated).
+ */
+static int alloc_read_level(struct super_block *sb, u64 *dst, u64 words,
+			    u64 start, u64 words_per_block, const char *label)
+{
+	u64 blocks = (words + words_per_block - 1) / words_per_block;
+	u64 i, w = 0;
+
+	for (i = 0; i < blocks; i++) {
+		u64 remaining = words - w;
+		u64 n = min_t(u64, remaining, words_per_block);
+		struct buffer_head *bh;
+		u64 j;
+
+		bh = sb_bread(sb, start + i);
+		if (!bh) {
+			pr_err("briefs: failed to read allocator %s block %llu\n",
+			       label, start + i);
+			return -EIO;
+		}
+		for (j = 0; j < n; j++)
+			dst[w + j] = le64_to_cpu(((__le64 *)bh->b_data)[j]);
+		brelse(bh);
+		w += n;
+	}
+	return 0;
+}
+
 int briefs_alloc_init_at(struct briefs_alloc *alloc, struct super_block *sb,
                           u64 pool_block)
 {
 	struct buffer_head *bh;
 	struct alloc_pool_header *hdr;
 	u64 pool_start, l0_blocks, l1_blocks, l2_blocks;
-	u64 pos, i, w;
+	u64 pos;
+	int ret;
 
 	if (!alloc || !sb)
 		return -EINVAL;
@@ -118,71 +152,27 @@ int briefs_alloc_init_at(struct briefs_alloc *alloc, struct super_block *sb,
 	l1_blocks = (alloc->l1_words + words_per_block - 1) / words_per_block;
 	l2_blocks = (alloc->l2_words + words_per_block - 1) / words_per_block;
 
-	/* Read level 0 */
+	/*
+	 * Read the three levels (contiguously after the header) through
+	 * one shared loader -- the three hand-rolled loops had
+	 * triplicated (2026-12-24 audit).  The caller owns the shared
+	 * array cleanup on failure.
+	 */
 	pos = pool_start + 1;
-	w = 0;
-	for (i = 0; i < l0_blocks; i++) {
-		u64 remaining = alloc->l0_words - w;
-		u64 n = min_t(u64, remaining, words_per_block);
-		u64 j;
-
-		bh = sb_bread(sb, pos + i);
-		if (!bh) {
-			pr_err("briefs: failed to read allocator L0 block %llu\n", pos + i);
-			vfree(alloc->l0);
-			vfree(alloc->l1);
-			vfree(alloc->l2);
-			return -EIO;
-		}
-		for (j = 0; j < n; j++)
-			alloc->l0[w + j] = le64_to_cpu(((__le64 *)bh->b_data)[j]);
-		brelse(bh);
-		w += n;
-	}
-
-	/* Read level 1 */
+	ret = alloc_read_level(sb, alloc->l0, alloc->l0_words,
+			       pos, words_per_block, "L0");
+	if (ret)
+		goto out_free_arrays;
 	pos += l0_blocks;
-	w = 0;
-	for (i = 0; i < l1_blocks; i++) {
-		u64 remaining = alloc->l1_words - w;
-		u64 n = min_t(u64, remaining, words_per_block);
-		u64 j;
-
-		bh = sb_bread(sb, pos + i);
-		if (!bh) {
-			pr_err("briefs: failed to read allocator L1 block %llu\n", pos + i);
-			vfree(alloc->l0);
-			vfree(alloc->l1);
-			vfree(alloc->l2);
-			return -EIO;
-		}
-		for (j = 0; j < n; j++)
-			alloc->l1[w + j] = le64_to_cpu(((__le64 *)bh->b_data)[j]);
-		brelse(bh);
-		w += n;
-	}
-
-	/* Read level 2 */
+	ret = alloc_read_level(sb, alloc->l1, alloc->l1_words,
+			       pos, words_per_block, "L1");
+	if (ret)
+		goto out_free_arrays;
 	pos += l1_blocks;
-	w = 0;
-	for (i = 0; i < l2_blocks; i++) {
-		u64 remaining = alloc->l2_words - w;
-		u64 n = min_t(u64, remaining, words_per_block);
-		u64 j;
-
-		bh = sb_bread(sb, pos + i);
-		if (!bh) {
-			pr_err("briefs: failed to read allocator L2 block %llu\n", pos + i);
-			vfree(alloc->l0);
-			vfree(alloc->l1);
-			vfree(alloc->l2);
-			return -EIO;
-		}
-		for (j = 0; j < n; j++)
-			alloc->l2[w + j] = le64_to_cpu(((__le64 *)bh->b_data)[j]);
-		brelse(bh);
-		w += n;
-	}
+	ret = alloc_read_level(sb, alloc->l2, alloc->l2_words,
+			       pos, words_per_block, "L2");
+	if (ret)
+		goto out_free_arrays;
 
 	pr_debug("briefs: allocator at block %llu initialized from disk (%llu entries, %llu free)\n",
 		 pool_block, alloc->block_count, alloc->free_count);
@@ -215,6 +205,12 @@ int briefs_alloc_init_at(struct briefs_alloc *alloc, struct super_block *sb,
 		briefs_reserve_block(alloc, 0);
 
 	return 0;
+
+out_free_arrays:
+	vfree(alloc->l0);
+	vfree(alloc->l1);
+	vfree(alloc->l2);
+	return -EIO;
 }
 
 /*
