@@ -47,6 +47,46 @@ void briefs_free_blocks_range(struct briefs_sb_info *bsi, u64 phys_start, u64 le
 }
 
 /*
+ * Snapshot the indexed tree's root block under the seqcount.  Shared by
+ * the lookup and lower-bound query paths (2026-12-24 audit: the do/while
+ * root snapshot had duplicated); the caller owns the extent read lock
+ * around the tree walk that uses it.
+ */
+static u64 extent_snapshot_root(struct briefs_inode_info *binfo)
+{
+	u64 base;
+	unsigned int seq;
+
+	do {
+		seq = read_seqcount_begin(&binfo->extent_seq);
+		base = binfo->disk_inode.extent_inline_base;
+	} while (read_seqcount_retry(&binfo->extent_seq, seq));
+	return base;
+}
+
+/*
+ * Snapshot up to 8 inline extents under the seqcount; returns the count
+ * copied into @snap.  Shared by the lookup and lower-bound query paths
+ * (the copy loop had duplicated verbatim).
+ */
+static int extent_snapshot_inline(struct briefs_inode_info *binfo,
+				  struct briefs_extent snap[8])
+{
+	unsigned int seq;
+	int n, k;
+
+	do {
+		seq = read_seqcount_begin(&binfo->extent_seq);
+		n = binfo->disk_inode.num_extents_inline;
+		if (n > 8)
+			n = 8;
+		for (k = 0; k < n; k++)
+			snap[k] = binfo->disk_inode.inline_extents[k];
+	} while (read_seqcount_retry(&binfo->extent_seq, seq));
+	return n;
+}
+
+/*
  * briefs_read_extent - read an INLINE extent by logical index.
  *
  * After the B+ tree conversion this only serves the symlink paths (journal
@@ -100,16 +140,12 @@ int briefs_inode_lookup_iblock(struct super_block *sb,
 
 	if (di->flags & InodeFlagIndexed) {
 		u64 base;
-		unsigned seq;
 		int ret;
 
 		if (!trust_verified)
 			briefs_extent_read_lock(binfo);
 
-		do {
-			seq = read_seqcount_begin(&binfo->extent_seq);
-			base = di->extent_inline_base;
-		} while (read_seqcount_retry(&binfo->extent_seq, seq));
+		base = extent_snapshot_root(binfo);
 		if (base == 0)
 			ret = -ENOENT;
 		else
@@ -123,17 +159,9 @@ int briefs_inode_lookup_iblock(struct super_block *sb,
 
 	{
 		struct briefs_extent snap[8];
-		unsigned seq;
 		int n, k;
 
-		do {
-			seq = read_seqcount_begin(&binfo->extent_seq);
-			n = di->num_extents_inline;
-			if (n > 8)
-				n = 8;
-			for (k = 0; k < n; k++)
-				snap[k] = di->inline_extents[k];
-		} while (read_seqcount_retry(&binfo->extent_seq, seq));
+		n = extent_snapshot_inline(binfo, snap);
 
 		for (k = 0; k < n; k++) {
 			if (iblock >= snap[k].offset &&
@@ -166,16 +194,12 @@ int briefs_next_extent(struct super_block *sb, struct briefs_inode_info *binfo,
 
 	if (di->flags & InodeFlagIndexed) {
 		u64 base;
-		unsigned seq;
 		int ret;
 
 		if (!trust_verified)
 			briefs_extent_read_lock(binfo);
 
-		do {
-			seq = read_seqcount_begin(&binfo->extent_seq);
-			base = di->extent_inline_base;
-		} while (read_seqcount_retry(&binfo->extent_seq, seq));
+		base = extent_snapshot_root(binfo);
 		if (base == 0)
 			ret = -ENOENT;
 		else
@@ -189,19 +213,11 @@ int briefs_next_extent(struct super_block *sb, struct briefs_inode_info *binfo,
 
 	{
 		struct briefs_extent snap[8];
-		unsigned seq;
 		int n, k;
 		u64 best_off = U64_MAX;
 		int best = -1;
 
-		do {
-			seq = read_seqcount_begin(&binfo->extent_seq);
-			n = di->num_extents_inline;
-			if (n > 8)
-				n = 8;
-			for (k = 0; k < n; k++)
-				snap[k] = di->inline_extents[k];
-		} while (read_seqcount_retry(&binfo->extent_seq, seq));
+		n = extent_snapshot_inline(binfo, snap);
 
 		for (k = 0; k < n; k++) {
 			u64 off = snap[k].offset;
@@ -527,14 +543,7 @@ int briefs_rebuild_extent_list(struct super_block *sb,
 	briefs_btree_free_nodes_only(sb, di);
 
 	/* Reset to empty inline-only. */
-	briefs_extent_write_begin(binfo);
-	di->flags &= ~InodeFlagIndexed;
-	di->extent_inline_base = 0;
-	di->num_extents_inline = 0;
-	di->num_extents_total = 0;
-	memset(di->inline_extents, 0, sizeof(di->inline_extents));
-	binfo->cached_max_end = 0;
-	briefs_extent_write_end(binfo);
+	briefs_extent_reset_inline(binfo);
 
 	/* Re-insert kept extents in offset order. */
 	for (i = 0; i < n; i++) {
