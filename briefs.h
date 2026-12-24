@@ -279,21 +279,9 @@ void briefs_trie_iter_seek(struct trie_iter *iter, struct super_block *sb,
 
 /* VFS inode type macros */
 #define BRIEFS_S_IFMT   0170000  /* type of file */
-#define BRIEFS_S_IFSOCK 0140000  /* socket */
-#define BRIEFS_S_IFLNK  0120000  /* symbolic link */
-#define BRIEFS_S_IFREG  0100000  /* regular file */
-#define BRIEFS_S_IFBLK  0060000  /* block device */
 #define BRIEFS_S_IFDIR  0040000  /* directory */
-#define BRIEFS_S_IFCHR  0020000  /* character device */
-#define BRIEFS_S_IFIFO  0010000  /* FIFO */
 
-#define BRIEFS_S_ISOCK(m)  (((m) & BRIEFS_S_IFMT) == BRIEFS_S_IFSOCK)
-#define BRIEFS_S_ISLNK(m)  (((m) & BRIEFS_S_IFMT) == BRIEFS_S_IFLNK)
-#define BRIEFS_S_ISREG(m)  (((m) & BRIEFS_S_IFMT) == BRIEFS_S_IFREG)
-#define BRIEFS_S_ISBLK(m)  (((m) & BRIEFS_S_IFMT) == BRIEFS_S_IFBLK)
 #define BRIEFS_S_ISDIR(m)  (((m) & BRIEFS_S_IFMT) == BRIEFS_S_IFDIR)
-#define BRIEFS_S_ISCHR(m)  (((m) & BRIEFS_S_IFMT) == BRIEFS_S_IFCHR)
-#define BRIEFS_S_ISFIFO(m) (((m) & BRIEFS_S_IFMT) == BRIEFS_S_IFIFO)
 
 /* VFS structures */
 
@@ -358,9 +346,7 @@ struct briefs_verify_stats {
 };
 
 struct briefs_sb_info {
-	__u64 data_blocks;
 	__u64 free_data_blocks;
-	__u64 num_inodes;
 	__u64 free_inodes;
 	struct briefs_superblock *sb;
 	struct buffer_head *sb_bh;       /* superblock buffer_head, released on unmount */
@@ -585,12 +571,6 @@ static inline u64 abs_to_data(struct briefs_superblock *sb, u64 abs_block)
 	return abs_block - briefs_data_region_start(sb);
 }
 
-/* Convenience: first block of the inode table on disk */
-static inline u64 briefs_inode_table_start(struct briefs_superblock *sb)
-{
-	return le64_to_cpu(sb->inode_table_offset);
-}
-
 /*
  * Region 1's capacity in inodes: the table runs from
  * inode_table_offset up to eat_offset (the EAT block follows the
@@ -611,10 +591,15 @@ static inline u64 briefs_inode_table_region1_count(struct briefs_superblock *sb,
  * inode_table_offset2 is set (BRIEFS_FEATURE_INCOMPAT_ITABLE2, the
  * resize tool's inode-map extension), inos beyond S live at the
  * second region: existing inodes keep their addresses, so NFS
- * generation-based handles stay valid.  The region-relative index
- * (what briefs_inode_block_lock hashes) is returned via @rel_index
- * when non-NULL; the lock hash is consistent within a region, and
- * cross-region sharing of one mutex is harmless false contention.
+ * generation-based handles stay valid.  @rel_index, when non-NULL,
+ * receives the REGION-RELATIVE table index -- callers use it for the
+ * slot offset within the block (region-relative and absolute indices
+ * agree modulo inodes_per_block: region 1's capacity is a multiple
+ * of it).  briefs_inode_block_lock does NOT use this -- it hashes the
+ * plain absolute table index (ino - 1) / inodes_per_block, which is
+ * correct by the same multiple-of-inodes_per_block argument (same
+ * block always shares one mutex; a cross-region collision only adds
+ * harmless false contention).
  */
 static inline u64 briefs_inode_table_block(struct briefs_superblock *sb,
 					   u64 ino, u64 inodes_per_block,
@@ -640,9 +625,6 @@ static inline u64 briefs_inode_table_block(struct briefs_superblock *sb,
 extern const struct inode_operations briefs_dir_inode_ops;
 extern const struct inode_operations briefs_file_inode_ops;
 extern const struct inode_operations briefs_symlink_inode_ops;
-
-/* Extended-attribute handlers (user/trusted/security), wired to sb->s_xattr. */
-extern const struct xattr_handler * const briefs_xattr_handlers[];
 
 /* File operations */
 extern const struct file_operations briefs_dir_operations;

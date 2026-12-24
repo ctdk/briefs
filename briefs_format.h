@@ -894,14 +894,12 @@ struct briefs_trie_node {
 #define trie_node_inode(n)          get_unaligned_le64(&(n)->inode)
 #define trie_node_name_len(n)       get_unaligned_le16(&(n)->name_len)
 #define trie_node_name_offset(n)    get_unaligned_le16(&(n)->name_offset)
-#define trie_node_flags(n)          get_unaligned_le16(&(n)->flags)
 #define trie_node_child_count(n)    get_unaligned_le16(&(n)->child_count)
 #define trie_node_set_first_child(n, v)   put_unaligned_le64((u64)(v), &(n)->first_child)
 #define trie_node_set_next_sibling(n, v)  put_unaligned_le64((u64)(v), &(n)->next_sibling)
 #define trie_node_set_inode(n, v)         put_unaligned_le64((u64)(v), &(n)->inode)
 #define trie_node_set_name_len(n, v)      put_unaligned_le16((u16)(v), &(n)->name_len)
 #define trie_node_set_name_offset(n, v)   put_unaligned_le16((u16)(v), &(n)->name_offset)
-#define trie_node_set_flags(n, v)         put_unaligned_le16((u16)(v), &(n)->flags)
 #define trie_node_set_child_count(n, v)   put_unaligned_le16((u16)(v), &(n)->child_count)
 
 /*
@@ -922,31 +920,6 @@ struct briefs_trie_node {
 /* Maximum inline name length a packed trie slot can hold */
 #define TRIE_MAX_NAME_LEN BRIEFS_NAME_LEN
 
-/*
- * Validate a trie node reference before dereferencing. Returns 0 if valid,
- * -EINVAL if the ref looks corrupted. Used to detect sibling chain corruption
- * that could cause infinite loops in trie traversal.
- */
-static inline int briefs_validate_trie_ref(struct super_block *sb, u64 ref)
-{
-	u64 block, slot;
-
-	if (TRIE_REF_IS_NULL(ref))
-		return 0;
-
-	block = TRIE_REF_BLOCK(ref);
-	slot = TRIE_REF_SLOT(ref);
-
-	/* Slot must be in valid range [1, TRIE_SLOTS_PER_BLOCK) */
-	if (slot == 0 || slot >= TRIE_SLOTS_PER_BLOCK)
-		return -EINVAL;
-
-	/* Block must be within trie pool range */
-	if (block >= sb->s_blocksize / sizeof(struct briefs_trie_node))
-		return -EINVAL;
-
-	return 0;
-}
 
 /*
  * Report whether a block number names a real block on the backing device.

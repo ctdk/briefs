@@ -18,6 +18,7 @@
 #include "briefs.h"
 #include "briefs_alloc.h"
 #include "briefs_journal.h"
+#include "briefs_xattr.h"
 
 /*
  * briefs_sync_fs - sync the filesystem (called by sync(2), syncfs(2), umount).
@@ -379,6 +380,7 @@ int briefs_fill_super(struct super_block *sb, struct fs_context *fc) {
 	struct briefs_superblock *bsb;
 	struct inode *root_inode;
 	struct briefs_sb_info *bsi;
+	u64 fin, unknown_bits;
 	int ret = -EINVAL;
 
 	pr_debug("briefs: fill_super enter\n");
@@ -488,15 +490,13 @@ int briefs_fill_super(struct super_block *sb, struct fs_context *fc) {
 	 * kernel that does not know the bits -- it would derive a stale
 	 * data region base or read the single-arm inode table.
 	 */
-	if (le64_to_cpu(bsb->feature_incompat) &
-	    ~(BRIEFS_FEATURE_INCOMPAT_BTREE |
-	      BRIEFS_FEATURE_INCOMPAT_DATA_START |
-	      BRIEFS_FEATURE_INCOMPAT_ITABLE2)) {
+	fin = le64_to_cpu(bsb->feature_incompat);
+	unknown_bits = fin & ~(BRIEFS_FEATURE_INCOMPAT_BTREE |
+			       BRIEFS_FEATURE_INCOMPAT_DATA_START |
+			       BRIEFS_FEATURE_INCOMPAT_ITABLE2);
+	if (unknown_bits) {
 		pr_err("briefs: unknown incompatible feature bits 0x%llx\n",
-		       le64_to_cpu(bsb->feature_incompat) &
-		       ~(BRIEFS_FEATURE_INCOMPAT_BTREE |
-			 BRIEFS_FEATURE_INCOMPAT_DATA_START |
-			 BRIEFS_FEATURE_INCOMPAT_ITABLE2));
+		       unknown_bits);
 		ret = -EINVAL;
 		goto out_release;
 	}
@@ -508,7 +508,6 @@ int briefs_fill_super(struct super_block *sb, struct fs_context *fc) {
 	 * kernel's derived layout is authoritative for its images).
 	 */
 	{
-		u64 fin = le64_to_cpu(bsb->feature_incompat);
 		u64 drs = le64_to_cpu(bsb->data_region_start);
 		u64 it2 = le64_to_cpu(bsb->inode_table_offset2);
 
@@ -560,7 +559,7 @@ int briefs_fill_super(struct super_block *sb, struct fs_context *fc) {
 	ret = briefs_alloc_init(&bsi->alloc, sb, bsb);
 	if (ret) {
 		pr_err("briefs: failed to initialize data block allocator: %d\n", ret);
-		goto out_no_root;
+		goto out_release;
 	}
 
 	/* Initialize inode allocator */
@@ -568,7 +567,7 @@ int briefs_fill_super(struct super_block *sb, struct fs_context *fc) {
 	                           le64_to_cpu(bsb->inode_bitmap_offset));
 	if (ret) {
 		pr_err("briefs: failed to initialize inode allocator: %d\n", ret);
-		goto out_no_root;
+		goto out_release;
 	}
 
 	/* Initialize journal */
@@ -736,10 +735,8 @@ int briefs_fill_super(struct super_block *sb, struct fs_context *fc) {
 		goto out_iput;
 	}
 
-	bsi->data_blocks = le64_to_cpu(bsb->data_blocks);
 	bsi->free_data_blocks = le64_to_cpu(bsb->free_data_blocks);
 	/* Compute inode counts from the inode allocator pyramid */
-	bsi->num_inodes = bsi->inode_alloc.block_count;
 	bsi->free_inodes = bsi->inode_alloc.free_count;
 
 	/* Observability surfaces: register this sb on the global list (consumed

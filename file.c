@@ -1579,6 +1579,7 @@ const char *briefs_get_link(struct dentry *dentry, struct inode *inode,
 {
 	struct briefs_inode_info *binfo = briefs_i(inode);
 	char *link;
+	u64 copy_len;
 
 	pr_debug("briefs: get_link inode=%lu\n", (unsigned long)inode->i_ino);
 
@@ -1593,10 +1594,19 @@ const char *briefs_get_link(struct dentry *dentry, struct inode *inode,
 	if (!link)
 		return ERR_PTR(-ENOMEM);
 
-	/* Read the target from inline data or the first extent. */
+	/* Read the target from inline data or the first extent.
+	 * Corrupt-image hardening (2026-12-06 audit): the copy is clamped
+	 * to the source region -- i_size sizes the destination, but a
+	 * corrupt image claiming a size past the 256-byte inline region
+	 * or past the single block behind the extent would overread the
+	 * struct or the buffer head.  Legitimate targets always fit
+	 * (<= 256 inline, < 4096 in one block).
+	 */
+	copy_len = inode->i_size;
 	if (binfo->disk_inode.flags & InodeFlagInlineData) {
-		memcpy(link, binfo->disk_inode.inline_data, inode->i_size);
-		link[inode->i_size] = '\0';
+		copy_len = min_t(u64, copy_len, BRIEFS_INODE_INLINE_DATA_SIZE);
+		memcpy(link, binfo->disk_inode.inline_data, copy_len);
+		link[copy_len] = '\0';
 	} else if (binfo->disk_inode.num_extents_total > 0) {
 		struct briefs_extent ext;
 		int ret;
@@ -1613,8 +1623,9 @@ const char *briefs_get_link(struct dentry *dentry, struct inode *inode,
 			return ERR_PTR(-EIO);
 		}
 
-		memcpy(link, bh->b_data, inode->i_size);
-		link[inode->i_size] = '\0';
+		copy_len = min_t(u64, copy_len, inode->i_sb->s_blocksize);
+		memcpy(link, bh->b_data, copy_len);
+		link[copy_len] = '\0';
 		brelse(bh);
 	} else {
 		kfree(link);

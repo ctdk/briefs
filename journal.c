@@ -2046,10 +2046,10 @@ int briefs_journal_sync(struct briefs_journal *j) {
 	int ret;
 	if (!j) return 0;
 
-	/* Phase 3a: Flush all pending inode snapshots before syncing journal.
-	 * This is a no-op for now since we flush per-inode in briefs_inode_sync().
-	 * A future implementation would maintain a list of inodes with pending
-	 * snapshots and flush them all here. */
+	/* __briefs_journal_sync_locked drains the whole pending-snapshot
+	 * queue at entry (2026-12-06 audit: this comment still described
+	 * the pre-Phase-3a state where the flush was a no-op).
+	 */
 
 	mutex_lock(&j->write_lock);
 	ret = __briefs_journal_sync_locked(j, true);

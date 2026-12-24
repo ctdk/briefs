@@ -149,29 +149,4 @@ void briefs_alloc_recompute_summaries(struct briefs_alloc *alloc);
 /* Cleanup allocator (free vmalloc'd arrays) */
 void briefs_alloc_cleanup(struct briefs_alloc *alloc);
 
-/* Compute allocator level word counts for a given number of tracked entries */
-static inline void alloc_compute_levels(u64 data_blocks, u64 *l0w, u64 *l1w, u64 *l2w)
-{
-	u64 l2 = (data_blocks + 63) / 64;
-	u64 l1 = (l2 + 63) / 64;
-	u64 l0 = (l1 + 63) / 64;
-	if (l0 < 1) l0 = 1;
-	if (l1 < 1) l1 = 1;
-	if (l2 < 1) l2 = 1;
-	if (l0w) *l0w = l0;
-	if (l1w) *l1w = l1;
-	if (l2w) *l2w = l2;
-}
-
-
-/* Compute total pool blocks: 1 header + ceil(words/512) per level */
-static inline u64 alloc_pool_blocks(u64 l0w, u64 l1w, u64 l2w)
-{
-	u64 wpb = 512;
-	u64 blk = 1;
-	blk += (l0w + wpb - 1) / wpb;
-	blk += (l1w + wpb - 1) / wpb;
-	blk += (l2w + wpb - 1) / wpb;
-	return blk;
-}
 #endif /* _BRIEFS_ALLOC_H */

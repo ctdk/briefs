@@ -42,8 +42,7 @@ struct buffer_head *briefs_read_inode_block(struct super_block *sb, u64 ino,
 
 	table_block = briefs_inode_table_block(bsi->sb, ino,
 					       sb->s_blocksize / BRIEFS_INODE_SIZE,
-					       NULL);
-	index = ino - 1;
+					       &index);
 	slot_off = (index % (sb->s_blocksize / BRIEFS_INODE_SIZE)) * BRIEFS_INODE_SIZE;
 
 	if (!briefs_block_in_range(sb, table_block)) {
@@ -134,8 +133,7 @@ void briefs_readahead_dir_trie_root(struct super_block *sb, u64 ino)
 
 	table_block = briefs_inode_table_block(bsi->sb, ino,
 					       sb->s_blocksize / BRIEFS_INODE_SIZE,
-					       NULL);
-	index = ino - 1;
+					       &index);
 	slot_off = (index % (sb->s_blocksize / BRIEFS_INODE_SIZE)) * BRIEFS_INODE_SIZE;
 
 	if (!briefs_block_in_range(sb, table_block))
@@ -149,6 +147,7 @@ void briefs_readahead_dir_trie_root(struct super_block *sb, u64 ino)
 		di = (struct briefs_disk_inode *)(bh->b_data + slot_off);
 		root = le64_to_cpu(di->dir_trie_root);
 		if (root != 0 &&
+		    TRIE_REF_SLOT(root) < TRIE_SLOTS_PER_BLOCK &&
 		    briefs_block_in_range(sb, TRIE_REF_BLOCK(root)))
 			sb_breadahead(sb, TRIE_REF_BLOCK(root));
 		/* No cascade here: the readdir emit path already queued a
@@ -180,8 +179,7 @@ u64 briefs_load_dir_trie_root(struct super_block *sb, u64 ino)
 
 	table_block = briefs_inode_table_block(bsi->sb, ino,
 					       sb->s_blocksize / BRIEFS_INODE_SIZE,
-					       NULL);
-	index = ino - 1;
+					       &index);
 	slot_off = (index % (sb->s_blocksize / BRIEFS_INODE_SIZE)) * BRIEFS_INODE_SIZE;
 
 	if (!briefs_block_in_range(sb, table_block))

@@ -135,7 +135,7 @@ int briefs_alloc_init_at(struct briefs_alloc *alloc, struct super_block *sb,
 			return -EIO;
 		}
 		for (j = 0; j < n; j++)
-			alloc->l0[w + j] = le64_to_cpu(((u64 *)bh->b_data)[j]);
+			alloc->l0[w + j] = le64_to_cpu(((__le64 *)bh->b_data)[j]);
 		brelse(bh);
 		w += n;
 	}
@@ -157,7 +157,7 @@ int briefs_alloc_init_at(struct briefs_alloc *alloc, struct super_block *sb,
 			return -EIO;
 		}
 		for (j = 0; j < n; j++)
-			alloc->l1[w + j] = le64_to_cpu(((u64 *)bh->b_data)[j]);
+			alloc->l1[w + j] = le64_to_cpu(((__le64 *)bh->b_data)[j]);
 		brelse(bh);
 		w += n;
 	}
@@ -179,7 +179,7 @@ int briefs_alloc_init_at(struct briefs_alloc *alloc, struct super_block *sb,
 			return -EIO;
 		}
 		for (j = 0; j < n; j++)
-			alloc->l2[w + j] = le64_to_cpu(((u64 *)bh->b_data)[j]);
+			alloc->l2[w + j] = le64_to_cpu(((__le64 *)bh->b_data)[j]);
 		brelse(bh);
 		w += n;
 	}
@@ -276,6 +276,26 @@ static void briefs_propagate_l2_nonzero(struct briefs_alloc *alloc, u64 w2)
 }
 
 /*
+ * Data-class allocations must respect the metadata shield: the
+ * effective free count is free_count - meta_shield, so a fs filled
+ * to 100% stops at free_count == meta_shield, leaving the shielded
+ * blocks free for metadata.  Metadata allocations (for_meta) bypass
+ * the shield and draw from the full free_count (ENOSPC only at true
+ * exhaustion).  The inode allocator carries meta_shield == 0, where
+ * this is a no-op.  Single source for the three allocation entry
+ * points (2026-12-06 audit: the computation had triplicated).
+ */
+static inline u64 alloc_data_avail(const struct briefs_alloc *alloc,
+				   bool for_meta)
+{
+	if (for_meta)
+		return alloc->free_count;
+	if (alloc->free_count > alloc->meta_shield)
+		return alloc->free_count - alloc->meta_shield;
+	return 0;
+}
+
+/*
  * Allocate a single free block.
  * Returns data-relative block number, or 0 if no space.
  */
@@ -301,12 +321,8 @@ static u64 __briefs_alloc_block(struct briefs_alloc *alloc, bool for_meta)
 	 * full free_count (ENOSPC only at true exhaustion).  The inode allocator
 	 * (bsi->inode_alloc) has meta_shield == 0, so this is a no-op for it.
 	 */
-	avail = alloc->free_count;
-	if (!for_meta && avail > alloc->meta_shield)
-		avail -= alloc->meta_shield;
-	else if (!for_meta)
-		avail = 0;
-	if (!alloc || avail == 0 || !alloc->l0) {
+	avail = alloc_data_avail(alloc, for_meta);
+	if (avail == 0 || !alloc->l0) {
 		mutex_unlock(&alloc->lock);
 		return 0;
 	}
@@ -441,11 +457,7 @@ u64 briefs_alloc_block_high(struct briefs_alloc *alloc)
 
 	/* Same ENOSPC discipline as __briefs_alloc_block(for_meta=false):
 	 * data-class allocations stop at the metadata shield. */
-	avail = alloc->free_count;
-	if (avail > alloc->meta_shield)
-		avail -= alloc->meta_shield;
-	else
-		avail = 0;
+	avail = alloc_data_avail(alloc, false);
 	if (avail == 0 || !alloc->l0) {
 		mutex_unlock(&alloc->lock);
 		return 0;
@@ -521,8 +533,7 @@ u64 briefs_alloc_blocks(struct briefs_alloc *alloc, u64 n)
 	 * (briefs_alloc_blocks is only ever used for data, never metadata.)
 	 */
 	{
-		u64 data_avail = alloc->free_count > alloc->meta_shield
-			? alloc->free_count - alloc->meta_shield : 0;
+		u64 data_avail = alloc_data_avail(alloc, false);
 		if (n > data_avail || n > alloc->block_count) {
 			mutex_unlock(&alloc->lock);
 			return 0;
@@ -547,6 +558,12 @@ u64 briefs_alloc_blocks(struct briefs_alloc *alloc, u64 n)
 	 * The hint only ever advances across a contiguous observed-zero run
 	 * (w2 == hint), so it can never skip a word with free bits, and frees
 	 * lower it again; allocation order is identical to a scan from 0.
+	 */
+	/* Twin of briefs_trim_fs's maximal-run walker below (2026-12-06
+	 * audit D3): same TrailingZeros64 scan and word-boundary masking;
+	 * this copy starts at the allocation rover's first_free_w2 hint,
+	 * which trim deliberately lacks -- trim must see every free run
+	 * even below the rover.  Keep the bit-walk bodies in sync.
 	 */
 	for (w2 = alloc->first_free_w2; w2 < alloc->l2_words; w2++) {
 		u64 word = alloc->l2[w2];
@@ -1265,11 +1282,9 @@ int briefs_alloc_sync(struct briefs_alloc *alloc)
 	int ret;
 	struct briefs_meta_batch mb;
 
-	mutex_lock(&alloc->lock);
-	if (!alloc || !alloc->sb || !alloc->l0) {
-		mutex_unlock(&alloc->lock);
+	if (!alloc || !alloc->sb || !alloc->l0)
 		return -EINVAL;
-	}
+	mutex_lock(&alloc->lock);
 
 	words_per_block = alloc->sb->s_blocksize / sizeof(u64);
 	l0_blocks = (alloc->l0_words + words_per_block - 1) / words_per_block;

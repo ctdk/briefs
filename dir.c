@@ -702,8 +702,12 @@ static int briefs_empty_dir(struct inode *inode, int *ret){
 									   entry_name_buf, &entry_name_len);
 
 		/* for the love of all that is good, remove this as soon as it
-		 * isn't needed. */
-		pr_debug("briefs: rmdir found entry '%s'\n", entry_name_buf);
+		 * isn't needed.  %.*s: the trie iterator fills exactly
+		 * entry_name_len bytes and does not NUL-terminate (2026-12-06
+		 * audit: %s could walk past the buffer).
+		 */
+		pr_debug("briefs: rmdir found entry '%.*s'\n",
+			 entry_name_len, entry_name_buf);
 
 		kfree(entry_name_buf);
 		briefs_trie_iter_free(iter);
