@@ -537,31 +537,40 @@ static void xattr_chain_descs_free(struct xattr_block_desc **descs, u32 nblocks)
 	kfree(descs);
 }
 
-static int xattr_add_entry_block(struct xattr_block_desc ***blocks, u32 *nblocks)
+/*
+ * Allocate one zeroed descriptor, grow the array, and append it.  The
+ * single source for both block kinds (2026-12-24 audit: the entry and
+ * continuation paths had duplicated allocate/krealloc/failure-cleanup/
+ * append); the continuation caller initializes its fields after.
+ */
+static struct xattr_block_desc *xattr_append_desc(struct xattr_block_desc ***blocks, u32 *nblocks)
 {
 	struct xattr_block_desc *d;
 	struct xattr_block_desc **grown;
 
 	d = kzalloc(sizeof(*d), GFP_KERNEL);
 	if (!d)
-		return -ENOMEM;
+		return NULL;
 	grown = krealloc(*blocks, (*nblocks + 1) * sizeof(**blocks), GFP_KERNEL);
 	if (!grown) {
 		kfree(d);
-		return -ENOMEM;
+		return NULL;
 	}
 	*blocks = grown;
 	(*blocks)[(*nblocks)++] = d;
-	return 0;
+	return d;
+}
+
+static int xattr_add_entry_block(struct xattr_block_desc ***blocks, u32 *nblocks)
+{
+	return xattr_append_desc(blocks, nblocks) ? 0 : -ENOMEM;
 }
 
 static int xattr_add_cont_block(struct xattr_block_desc ***blocks, u32 *nblocks,
 				u32 kv_idx, u32 value_off, u32 frag_len)
 {
-	struct xattr_block_desc *d;
-	struct xattr_block_desc **grown;
+	struct xattr_block_desc *d = xattr_append_desc(blocks, nblocks);
 
-	d = kzalloc(sizeof(*d), GFP_KERNEL);
 	if (!d)
 		return -ENOMEM;
 	d->cont = true;
@@ -569,13 +578,6 @@ static int xattr_add_cont_block(struct xattr_block_desc ***blocks, u32 *nblocks,
 	d->c.kv_idx = kv_idx;
 	d->c.value_off = value_off;
 	d->c.frag_len = frag_len;
-	grown = krealloc(*blocks, (*nblocks + 1) * sizeof(**blocks), GFP_KERNEL);
-	if (!grown) {
-		kfree(d);
-		return -ENOMEM;
-	}
-	*blocks = grown;
-	(*blocks)[(*nblocks)++] = d;
 	return 0;
 }
 
@@ -1298,94 +1300,62 @@ void briefs_xattr_free(struct inode *inode)
 
 /* ---- handlers --------------------------------------------------------- */
 
+/*
+ * One get and one set callback for all three namespaces: every
+ * per-namespace wrapper had the identical body (the handler's prefix
+ * is what selects the namespace, via xattr_full_name).  Only .list
+ * differs per namespace (2026-12-24 audit: six identical wrappers).
+ */
+static int briefs_xattr_get_common(const struct xattr_handler *handler,
+				    struct dentry *unused,
+				    struct inode *inode, const char *name,
+				    void *buffer, size_t size)
+{
+	return briefs_xattr_get(inode, xattr_full_name(handler, name),
+				buffer, size);
+}
+
+static int briefs_xattr_set_common(const struct xattr_handler *handler,
+				   struct mnt_idmap *idmap,
+				   struct dentry *unused,
+				   struct inode *inode, const char *name,
+				   const void *value, size_t size, int flags)
+{
+	return briefs_xattr_set(inode, xattr_full_name(handler, name),
+				value, size, flags);
+}
+
 static bool briefs_xattr_user_list(struct dentry *dentry)
 {
 	return true;
 }
-
-static int briefs_xattr_user_get(const struct xattr_handler *handler,
-				 struct dentry *unused, struct inode *inode,
-				 const char *name, void *buffer, size_t size)
-{
-	return briefs_xattr_get(inode, xattr_full_name(handler, name),
-				buffer, size);
-}
-
-static int briefs_xattr_user_set(const struct xattr_handler *handler,
-				 struct mnt_idmap *idmap,
-				 struct dentry *unused, struct inode *inode,
-				 const char *name, const void *value,
-				 size_t size, int flags)
-{
-	return briefs_xattr_set(inode, xattr_full_name(handler, name),
-				value, size, flags);
-}
-
 static bool briefs_xattr_trusted_list(struct dentry *dentry)
 {
 	return capable(CAP_SYS_ADMIN);
 }
-
-static int briefs_xattr_trusted_get(const struct xattr_handler *handler,
-				    struct dentry *unused, struct inode *inode,
-				    const char *name, void *buffer, size_t size)
-{
-	return briefs_xattr_get(inode, xattr_full_name(handler, name),
-				buffer, size);
-}
-
-static int briefs_xattr_trusted_set(const struct xattr_handler *handler,
-				    struct mnt_idmap *idmap,
-				    struct dentry *unused, struct inode *inode,
-				    const char *name, const void *value,
-				    size_t size, int flags)
-{
-	return briefs_xattr_set(inode, xattr_full_name(handler, name),
-				value, size, flags);
-}
-
 static bool briefs_xattr_security_list(struct dentry *dentry)
 {
 	return true;
 }
-
-static int briefs_xattr_security_get(const struct xattr_handler *handler,
-				     struct dentry *unused, struct inode *inode,
-				     const char *name, void *buffer, size_t size)
-{
-	return briefs_xattr_get(inode, xattr_full_name(handler, name),
-				buffer, size);
-}
-
-static int briefs_xattr_security_set(const struct xattr_handler *handler,
-				     struct mnt_idmap *idmap,
-				     struct dentry *unused,
-				     struct inode *inode, const char *name,
-				     const void *value, size_t size, int flags)
-{
-	return briefs_xattr_set(inode, xattr_full_name(handler, name),
-				value, size, flags);
-}
-
 static const struct xattr_handler briefs_xattr_user_handler = {
 	.prefix	= XATTR_USER_PREFIX,
 	.list	= briefs_xattr_user_list,
-	.get	= briefs_xattr_user_get,
-	.set	= briefs_xattr_user_set,
+	.get	= briefs_xattr_get_common,
+	.set	= briefs_xattr_set_common,
 };
 
 static const struct xattr_handler briefs_xattr_trusted_handler = {
 	.prefix	= XATTR_TRUSTED_PREFIX,
 	.list	= briefs_xattr_trusted_list,
-	.get	= briefs_xattr_trusted_get,
-	.set	= briefs_xattr_trusted_set,
+	.get	= briefs_xattr_get_common,
+	.set	= briefs_xattr_set_common,
 };
 
 static const struct xattr_handler briefs_xattr_security_handler = {
 	.prefix	= XATTR_SECURITY_PREFIX,
 	.list	= briefs_xattr_security_list,
-	.get	= briefs_xattr_security_get,
-	.set	= briefs_xattr_security_set,
+	.get	= briefs_xattr_get_common,
+	.set	= briefs_xattr_set_common,
 };
 
 const struct xattr_handler * const briefs_xattr_handlers[] = {
