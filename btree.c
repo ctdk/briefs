@@ -1840,14 +1840,7 @@ int briefs_btree_delete_range(struct super_block *sb, struct briefs_inode *di,
 		 * cache and count.
 		 */
 		*modified = true;
-		briefs_extent_write_begin(binfo);
-		di->flags &= ~InodeFlagIndexed;
-		di->extent_inline_base = 0;
-		di->num_extents_inline = 0;
-		di->num_extents_total = 0;
-		memset(di->inline_extents, 0, sizeof(di->inline_extents));
-		binfo->cached_max_end = 0;
-		briefs_extent_write_end(binfo);
+		briefs_extent_reset_inline(binfo);
 
 		if (nright == 0)
 			return 0;

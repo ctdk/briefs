@@ -506,6 +506,27 @@ static inline void briefs_extent_write_end(struct briefs_inode_info *binfo)
 }
 
 /*
+ * Reset the inode's extent state to empty inline-only: drop the indexed
+ * flag, clear every extent count and the inline array, and invalidate
+ * the max-end cache, under the seqcount discipline.  The single source
+ * for the two teardown/rebuild paths that had duplicated it verbatim
+ * (2026-12-24 audit).
+ */
+static inline void briefs_extent_reset_inline(struct briefs_inode_info *binfo)
+{
+	struct briefs_inode *di = &binfo->disk_inode;
+
+	briefs_extent_write_begin(binfo);
+	di->flags &= ~InodeFlagIndexed;
+	di->extent_inline_base = 0;
+	di->num_extents_inline = 0;
+	di->num_extents_total = 0;
+	memset(di->inline_extents, 0, sizeof(di->inline_extents));
+	binfo->cached_max_end = 0;
+	briefs_extent_write_end(binfo);
+}
+
+/*
  * Take extent_lock shared around a btree tree read. All node mutators hold the
  * lock exclusive, so a reader holding it shared can never observe a node
  * between the in-place b_data edit and btree_commit_node()'s checksum store,
