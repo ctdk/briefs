@@ -6,8 +6,9 @@
   independent or unique to briefs. (Started: norecovery, errors=, debug/nodebug.)
 - Revise briefs(5) man page.
 - Quotas
-- online resize
-- extend inode map/add inodes to existing volume
+- online resize (offline resize now exists: resize.briefs grows a volume
+  and extends its inode map -- the online/mounted variant is the remaining
+  TODO)
 - investigate and address issues found in performance testing
 - bare metal testing
 - large volume testing

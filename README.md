@@ -64,7 +64,7 @@ BrieFS recognizes the following filesystem-specific mount options:
 RELATED
 -------
 
-* [github.com/ctdk/briefs-utils](https://github.com/ctdk/briefs-utils): The briefs utilities, written in Golang, composed of `mkfs.briefs`, `fsck.briefs`, and `fuse.briefs`. `mkfs.briefs` creates BrieFS volumes, `fsck.briefs` checks and repairs BrieFS volumes, and `fuse.briefs` provides an **experimental** read-write FUSE bridge for those same BrieFS volumes. The FUSE bridge implements full kernel parity (all dir/file ops, xattrs, POSIX ACLs, fileattr/chattr, renameat2, fallocate/setattr/killpriv, XFS-style forced shutdown via `XFS_IOC_GOINGDOWN`) with a Go port of the kernel journal, and has been validated across the full generic xfstests suite (793 tests; latest run 2026-09-20: 349 PASS / 33 FAIL / 0 HANG, every residual failure triaged). See the `xfstests-fuse-status.md` document in `briefs-utils` for the current xfstests pass/fail record and known issues.
+* [github.com/ctdk/briefs-utils](https://github.com/ctdk/briefs-utils): The briefs utilities, written in Golang, composed of `mkfs.briefs`, `fsck.briefs`, `resize.briefs`, and `fuse.briefs`. `mkfs.briefs` creates BrieFS volumes, `fsck.briefs` checks and repairs them (including validation of resized volumes), `resize.briefs` grows a volume offline and can extend its inode map (BrieFS 0.9.8+), and `fuse.briefs` provides an **experimental** read-write FUSE bridge for those same BrieFS volumes. The FUSE bridge implements full kernel parity (all dir/file ops, xattrs, POSIX ACLs, fileattr/chattr, renameat2, fallocate/setattr/killpriv, XFS-style forced shutdown via `XFS_IOC_GOINGDOWN`) with a Go port of the kernel journal; its 2026-09 full-suite round closed at 349 PASS / 33 FAIL / 0 HANG, and in 2026-12 it received the kernel's crash-replay corruption fixes (the 335 trie-block exclusion set, the 392 pinned-root adoption, and stamp-wins xattr finals) — see the `xfstests-fuse-status.md` document in `briefs-utils` for the current pass/fail record and known issues.
 * [github.com/ctdk/modern-xiafs](https://github.com/ctdk/modern-xiafs): Computer filesystem archaeology. A port of an ancient Linux filesystem to modern kernels, updated as I get around to it.
 
 RATIONALE
@@ -84,7 +84,7 @@ Since trying out AI assisted coding was part of the reason for this in the first
 SUPPORTED KERNEL VERSIONS
 -------------------------
 
-For certain values of "support", anyway. Primary development is done against the Debian trixie kernel, 6.12.x, and the full xfstests suite now closes on BOTH bookend kernels: stock 6.12.111 (445 pass / 3 accepted-config fails / 0 hangs) and 7.3.0-rc4 built with lockdep (450 pass / 1 accepted fail / 0 hangs, zero lockdep findings across all 793 tests) — the 7.x rounds having surfaced and led to fixes for the 7.x mandatory `->setlease` member, a 6.17+ iomap zeroing assertion, and the cgroup-writeback re-enable behind generic/563. As of the 2026-09 compat work, however, the same source tree builds and runs on everything from 6.12 up through the current `linux` git master: all kernel-version conditionals are consolidated in one place, the `compat/` directory (feature flags plus static-inline wrapper functions with the `#if`s inside their bodies), so no `#ifdef LINUX_VERSION_CODE`s are scattered through the rest of the sources. See the build matrix section below for how that range is actually exercised.
+For certain values of "support", anyway. Primary development and the full-suite gate now run on 7.3.0-rc4 built with lockdep (best result 453 pass / 1 accepted fail / 0 hangs over 796 tests, zero lockdep findings), with 6.12 still in the build matrix and historically closed at 445 pass / 3 accepted-config fails — the gate moved to the 7.x-only policy after a 6.12.y cgroup-writeback UAF (CVE-2026-31703) made 6.12 rounds untrustworthy for the writeback paths. The 7.x rounds surfaced and led to fixes for the 7.x mandatory `->setlease` member, a 6.17+ iomap zeroing assertion, and the cgroup-writeback re-enable behind generic/563; the 2026-12 resize and audit campaigns were gated on 7.3 (best: 453/1). As of the 2026-09 compat work, however, the same source tree builds and runs on everything from 6.12 up through the current `linux` git master: all kernel-version conditionals are consolidated in one place, the `compat/` directory (feature flags plus static-inline wrapper functions with the `#if`s inside their bodies), so no `#ifdef LINUX_VERSION_CODE`s are scattered through the rest of the sources. See the build matrix section below for how that range is actually exercised.
 
 BUILD MATRIX
 ------------
@@ -174,6 +174,13 @@ WORKS
   (append-only), +d (nodump), +A (noatime), exposed through both
   `FS_IOC_{GET,SET}FLAGS` and `FS_IOC_FS{GET,SET}XATTR`
 * Birth time (btime / `STATX_BTIME`) via statx
+* Offline volume growth and inode-map extension via `resize.briefs`
+  (BrieFS 0.9.8+): the journal relocates to the new tail and the
+  allocator pool is rebuilt in the freed space while the data region
+  start — and every absolute extent/trie reference — stays put;
+  with `--inodes` the inode table grows a second, zeroed region so
+  existing inode numbers (and NFS file handles) stay valid. The resize
+  is crash-atomic at the superblock flip.
 
 DEFINITELY MISSING OR BROKEN
 ----------------------------
@@ -183,8 +190,10 @@ DEFINITELY MISSING OR BROKEN
 * Data journaling is not implemented. Metadata (allocations, inode updates, directory changes, etc.) is journaled and replayed on mount, but ordinary file writeback goes through the page cache and is only durable after `sync`/`fsync`/flush. A crash after a buffered write but before flush may lose data. This is the same trade-off most filesystems make by default; full data journaling is not currently planned.
 * No quotas, reflink/COW, fscrypt, fsverity, or online resize. Extended
   attributes (user, trusted, and security namespaces), POSIX ACLs, direct
-  I/O, and chattr/lsattr inode flags are supported.
-* FUSE implementation (requires less commitment than the kernel module). An experimental read-write FUSE bridge exists via briefs-utils (`fuse.briefs`), with full kernel parity (all dir/file ops, xattrs, POSIX ACLs, fileattr/chattr, renameat2, fallocate/setattr/killpriv, XFS-style forced shutdown via `XFS_IOC_GOINGDOWN`) and a Go port of the kernel journal. It has been validated across the full generic xfstests suite (793 tests; latest run 2026-09-20: 349 PASS / 33 FAIL / 0 HANG, every residual failure triaged). See the `xfstests-fuse-status.md` document in `briefs-utils` for the current pass/fail record and known issues.
+  I/O, chattr/lsattr inode flags, and **offline** resize (volume growth
+  and inode-map extension via `resize.briefs`; the volume must be
+  unmounted with a clean journal) are supported.
+* FUSE implementation (requires less commitment than the kernel module). An experimental read-write FUSE bridge exists via briefs-utils (`fuse.briefs`), with full kernel parity (all dir/file ops, xattrs, POSIX ACLs, fileattr/chattr, renameat2, fallocate/setattr/killpriv, XFS-style forced shutdown via `XFS_IOC_GOINGDOWN`) and a Go port of the kernel journal. Its 2026-09 full-suite round closed at 349 PASS / 33 FAIL / 0 HANG with every residual failure triaged; in 2026-12 it additionally received the kernel's crash-replay corruption fixes (335/392/stamp-wins). See the `xfstests-fuse-status.md` document in `briefs-utils` for the current pass/fail record and known issues.
 * Thorough annotations - Annotating the source code thoroughly will wait until things settle down. Right now everything's still in constant flux, so there's no point thoroughly annotating something that may change unrecognizably or flat out disappear soon.
 * Refactoring. Since BrieFS is partly a project to learn about using AI assistance while coding, even though I've been reviewing what it's doing there's definitely some weirdness and clunkiness that needs to be gussied up and organized so it's easier to understand. This will go nicely hand in hand with the annotation project above.
 
@@ -193,7 +202,7 @@ LIMITS
 
 Where the on-disk fields are wide enough that they aren't the binding constraint, the practical limits come from the VFS ceilings or from allocator/encoding widths:
 
-* **Block size** is effectively fixed at 4096 bytes. `mkfs.briefs -b` accepts any power of two, but the kernel module hardcodes `sb_set_blocksize(sb, 4096)` and the on-disk layout assumes 4096 throughout, so only 4096 actually mounts.
+* **Block size** is fixed at 4096 bytes (and inode size at 512). `mkfs.briefs -b` accepts any power of two, but the mount gate refuses any image carrying other values — the kernel hardcodes `sb_set_blocksize(sb, 4096)` and `BRIEFS_INODE_SIZE`, while the Go tools compute the inode-table layout from the superblock fields, so a mismatched geometry would silently disagree about where every inode lives (the gate pins both sides to the same constants).
 * **File size** is bounded by the VFS ceiling `MAX_LFS_FILESIZE` (2^63−1 bytes on 64-bit, ~8 EiB), set as `s_maxbytes`. The allocator returns ENOSPC long before this binds on any real volume. Inline data is at most 256 bytes, and a file uses up to 8 inline extents before spilling into the B+ tree extent index.
 * **Volume size** is limited by directory-trie node references, which encode the block number in the top 58 bits of a 64-bit word (`block << 6 | slot`). That gives a practical ceiling of 2^58 blocks, i.e. 2^58 × 4096 = 2^70 bytes (~1 ZiB). The on-disk `total_blocks` is a full 64-bit field (2^64 blocks theoretical), and `mkfs.briefs` imposes no upper cap, only a minimum.
 * **Directories** have no per-directory entry cap (no ext2-style 32000 limit). A trie page holds 64 nodes per 4 KiB and chains on demand, bounded only by free space. Entry names are limited to `NAME_MAX` (255 bytes).
@@ -203,7 +212,7 @@ Where the on-disk fields are wide enough that they aren't the binding constraint
   blocks.  A single attribute value may be split across continuation blocks,
   so the practical per-value limit is the VFS `XATTR_SIZE_MAX` ceiling
   (65536 bytes on Linux).
-* **Inodes**: the inode number is a 64-bit field. `mkfs.briefs` provisions one inode per `inode-ratio` blocks (default 8, minimum 100), so a freshly made filesystem has `totalBlocks / inode-ratio` inodes available.
+* **Inodes**: the inode number is a 64-bit field. `mkfs.briefs` provisions one inode per `inode-ratio` blocks (default 8, minimum 100), so a freshly made filesystem has `totalBlocks / inode-ratio` inodes available; `resize.briefs --inodes` (or `--inode-ratio`) extends the capacity offline — existing inodes keep their addresses, and the inodes beyond the first table region live in a second region (`inode_table_offset2`). A data-only grow of an inode-extended volume is refused, because that second region sits in the growth path.
 * **Timestamps**: on disk, 64-bit seconds plus 64-bit nanoseconds, at 1 ns granularity (`s_time_gran = 1`). BrieFS does not set `s_time_min`/`s_time_max`, so the VFS defaults apply (`TIME64_MIN` … `TIME64_MAX`, ±(2^63−1) seconds from the epoch, ~±292 billion years). BrieFS never clamps timestamps, so values outside the representable range are rejected by the VFS rather than silently wrapped.
 * **Journal**: a fixed-size metadata-only ring, 64 blocks by default (`mkfs.briefs -j`), with a separate checkpoint block. There is no data journaling.
 

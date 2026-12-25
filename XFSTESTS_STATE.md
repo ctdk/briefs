@@ -1,11 +1,80 @@
 # BrieFS xfstests state
 
-State of the `generic` xfstests group against the BrieFS kernel module, as
-measured by fresh full-suite and targeted runs on the VM.
+State of the `generic` xfstests group (plus the BrieFS-specific
+`tests/briefs/` tests, swept into every suite since 2026-12) against
+the BrieFS kernel module, as measured by fresh full-suite and targeted
+runs on the VM.
 
 ## Overview
 
-**Current state (2026-11-22, `master` at `0cd5413`, merged and pushed):
+**Current state (2025-12-25, `master` at `731cfe5`, merged and pushed):
+the resize campaign, the 2026-12-06 code audit, and the 2026-12-24
+cleanup are all SHIPPED, and the suite record is the best it has been.**
+Four campaigns in sequence:
+
+* **The offline resize campaign (12-03..12-05, shipped as v0.9.8):**
+  Phase 0 added the resize format fields (`data_region_start`,
+  `inode_table_offset2`, `resize_seq`) with two incompat bits and the
+  two-arm inode-table formula shared by kernel/Go/FUSE/fsck; Phase 1
+  shipped `resize.briefs` (journal relocate + pool rebuild in the
+  arena, one-sb-block flip, crash-atomic); Phase 2 added offline
+  inode-map extension (`--inodes`/`--inode-ratio`/`--no-grow-data`),
+  with fsck gaining explicit resized-layout validation.  The 0.9.8
+  baseline gate was **451 / 2 / 341 / 2 / 0** with the three
+  BrieFS-specific tests (grow round-trip, inode extension, the 794
+  crash-replay rig, moved to `briefs/`) all passing in-suite — and it
+  caught the bare-number test-keying bug that had silently broken the
+  briefs sweep.
+* **The 2026-12-06 code audit (report-only, then fully executed):**
+  three-agent audit + sparse/vet/staticcheck found the severity-1
+  set (wrong stamper at 5 create-path persist sites — an fsync'd
+  create could be lost at crash-replay; fsck `--repair` corrupting
+  RESIZED volumes; the FUSE bridge missing three kernel crash-replay
+  fixes — 335 exclusion set, 392 adopt-don't-zero, stamp-wins xattr;
+  the Go mount gate missing the kernel's resize range checks), the
+  severity-2 set (block_seq always 1, the retire NULL fall-through,
+  `--no-grow-data` underflow and wrong semantics, fsck nil-panic on a
+  corrupt pyramid), and a severity-3 cleanup list.  The severity-2
+  validation round found three MORE resize bugs: never-mounted
+  resized volumes failed fsck's journal walk, mode-G data grow of an
+  inode-extended volume corrupted it (now refused), and verify's
+  inode checks were gated on the sticky ITABLE2 bit.  All fixed.
+  Gates: **453 / 1** (severity 1, best result to date), **450 / 3**
+  (severity 2, split by the soft-lockup incident below), **453 / 2**
+  (closing; the second fail is generic/753, below).
+* **The 2026-12-24 cleanup campaign:** the residual duplication/dead
+  code/verbosity audit executed in 11 batches — saveBlock's
+  impossible error, allocator readers in both repos, the B-tree split
+  content helper, the FUSE raw-slot writer and retirement helper,
+  honest replay comments, and the dead declarations.  Closing kernel
+  gate **453 / 2 / 339 / 2 / 0** (single leg, zero incidents — the
+  first full-suite run under the host THP=never mitigation); the
+  FUSE replay subset ran **11 / 1 / 1** with per-test fsck clean.
+  One live regression was caught and fixed inside the campaign (a
+  `clear()` conversion panicked where the loop form silently no-ops).
+* **The infrastructure thread (12-05..12-25):** four silent
+  corruption events on the development host (two userspace heap
+  corruptions — one cross-filesystem, exonerating briefs; a
+  virtio-net death; a guest-kernel spinlock in a no-legal-owner state)
+  were root-chased to the host level: memtest86+ passed, and the
+  guest-only pattern plus QEMU's explicit MADV_HUGEPAGE on guest RAM
+  pointed at THP+KVM — the host was switched to transparent
+  hugepage `never` (verified: guest hugepages dropped to zero) and
+  the watcher gained a frozen-log detector.  The closing cleanup
+  gate, the first under the mitigation, was a single uninterrupted
+  leg.
+
+The accepted FAIL set is now `311` alone in a clean gate, with
+`generic/753` a known intermittent (the pre-existing dm-error
+`mark_buffer_dirty` WARN — 2-in-10 flake, identical dmesg signature,
+unchanged by the cleanup), `generic/464` a ~1-in-30 host flake
+(ext4-reproduced, briefs exonerated by construction), and the standing
+475/492 skips.  BrieFS-specific tests live in `tests/briefs/` and run
+in every suite.  A data-only grow of an inode-extended volume is
+refused by the resize tool (validated corruption), and never-mounted
+resized volumes fsck clean.
+
+**Prior state (2026-11-22, `master` at `0cd5413`, merged and pushed):
 the generic/455 log-writes flake and the generic/048/049 residual are
 CLOSED, and an on-disk format addition closes the last replay-ordering
 race by construction.**  Three campaigns, all root-caused from
