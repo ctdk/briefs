@@ -445,7 +445,7 @@ const struct iomap_ops briefs_write_iomap_ops = {
  *
  * Most dirty folios were allocated at write_begin time
  * (briefs_write_iomap_ops.begin) or at mmap-fault time (briefs_vm_page_mkwrite
- * -> iomap_page_mkwrite, briefs_file.c) and arrive here already mapped, so
+ * -> iomap_page_mkwrite, file.c) and arrive here already mapped, so
  * writeback just re-maps them and submits a bio -- the write=true lookup hits
  * and takes no locks beyond the seqcount read.  write=true (allocate on a miss,
  * convert unwritten in place) is kept as the safety net for any dirty hole that
@@ -524,7 +524,7 @@ const struct iomap_writeback_ops briefs_writeback_ops = {
  * returns, so ki_pos here is still the ORIGINAL write offset and
  * ki_pos + size is the new EOF when the write extended the file.  Update
  * i_size and mark the inode dirty so briefs_write_inode persists the new
- * disk_inode.filesize (briefs_inode.c briefs_write_inode copies inode->i_size
+ * disk_inode.filesize (inode.c briefs_write_inode copies inode->i_size
  * to binfo->disk_inode.filesize).  mark_inode_dirty is needed even when begin
  * hit an already-allocated extent (no allocation -> no mark_inode_dirty there):
  * without it a DIO write that only extends EOF into a pre-existing block would

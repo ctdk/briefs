@@ -47,15 +47,6 @@
 #include "briefs_journal.h"
 #include "briefs_debug.h"
 
-/* Result of a node split, propagated up so the parent can absorb the separator.
- * For a leaf split, separator is the min key of the right half. For an internal
- * split, separator is the median key pushed up. */
-struct btree_split {
-	bool happened;
-	u64 sibling;      /* absolute block of the new right half */
-	u64 separator;    /* key pushed up to the parent */
-};
-
 /*
  * Read a B-tree node.  A buffer whose BH_Verified bit is set skips the magic +
  * checksum check outright: every successful verify memoizes in that bit, and

@@ -285,7 +285,7 @@ void briefs_trie_iter_seek(struct trie_iter *iter, struct super_block *sb,
 
 /* VFS structures */
 
-/* Per-mount flags set from mount options (briefs_super.c fs_context parser). */
+/* Per-mount flags set from mount options (super.c fs_context parser). */
 #define BRIEFS_MF_DEBUG      0x1   /* -o debug: create the debugfs tree + count stats */
 #define BRIEFS_MF_NORECOVERY 0x2   /* -o norecovery: skip journal replay; requires ro mount */
 #define BRIEFS_MF_ERRORS_CONT  0x4   /* -o errors=continue */
@@ -674,11 +674,11 @@ extern const struct fs_parameter_spec briefs_param_spec[];
 /* Fill superblock - entry point for mount */
 int briefs_fill_super(struct super_block *sb, struct fs_context *fc);
 
-/* fs_context lifecycle helpers (briefs_super.c). */
+/* fs_context lifecycle helpers (super.c). */
 int briefs_init_fs_context(struct fs_context *fc);
 
 /*
- * Observability surfaces (briefs_debug.c / briefs_sysfs.c / briefs_proc.c).
+ * Observability surfaces (debug.c / sysfs.c / proc.c).
  *
  * debugfs: per-sb tree under /sys/kernel/debug/briefs/<s_id>/, gated to -o debug.
  * sysfs:   per-sb attrs under /sys/fs/briefs/<s_id>/, always on.
@@ -961,7 +961,7 @@ void briefs_raise_unwritten_reserve(struct inode *inode, u64 u_new);
 void briefs_release_unwritten_reserve(struct inode *inode, u64 L);
 void briefs_drop_unwritten_reserve(struct inode *inode);
 
-/* Disk inode I/O helpers (briefs_inode.c) */
+/* Disk inode I/O helpers (inode.c) */
 struct buffer_head *briefs_read_inode_block(struct super_block *sb, u64 ino,
                                              struct briefs_disk_inode **di);
 void briefs_readahead_inode(struct super_block *sb, u64 ino);
@@ -1216,23 +1216,6 @@ static inline unsigned int briefs_user_flags_to_iflags(u32 user_flags)
 	return iflags;
 }
 
-/* Map VFS inode flags back to on-disk user_flags. */
-static inline u32 briefs_iflags_to_user_flags(unsigned int iflags)
-{
-	u32 user_flags = 0;
-
-	if (iflags & S_SYNC)
-		user_flags |= BRIEFS_USER_FLAG_SYNC;
-	if (iflags & S_IMMUTABLE)
-		user_flags |= BRIEFS_USER_FLAG_IMMUTABLE;
-	if (iflags & S_APPEND)
-		user_flags |= BRIEFS_USER_FLAG_APPEND;
-	if (iflags & S_NOATIME)
-		user_flags |= BRIEFS_USER_FLAG_NOATIME;
-	if (iflags & S_DIRSYNC)
-		user_flags |= BRIEFS_USER_FLAG_DIRSYNC;
-	return user_flags;
-}
 
 /* Apply binfo->disk_inode.user_flags to inode->i_flags. */
 static inline void briefs_apply_inode_flags(struct inode *inode)
@@ -1306,7 +1289,7 @@ static inline void briefs_sync_inode_fields(struct inode *inode,
 int briefs_update_parent_dir(struct inode *dir, struct briefs_sb_info *bsi,
                               ssize_t size_delta, int link_delta);
 
-/* New inode creation helpers (briefs_inode.c) */
+/* New inode creation helpers (inode.c) */
 struct inode *briefs_new_inode(struct mnt_idmap *idmap, struct inode *dir,
                                 struct dentry *dentry, umode_t mode, dev_t rdev);
 int briefs_finish_create(struct inode *dir, struct dentry *dentry,

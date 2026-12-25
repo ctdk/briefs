@@ -6,7 +6,8 @@
 #include "briefs.h"
 
 /* Global list of live per-sb info structs; iterated by /proc/fs/briefs/mounts.
- * Defined in briefs_debug.c. Manipulated under briefs_sb_list_lock. */
+ * Defined in debug.c. Manipulated under briefs_sb_list_lock.
+ */
 extern struct list_head briefs_sb_list;
 extern spinlock_t briefs_sb_list_lock;
 

@@ -181,9 +181,11 @@ struct briefs_journal {
 
 	/*
 	 * Replay pass-1 pin map: ino -> that directory's FINAL dir_trie_root
-	 * from the last JRN_INODE_FULL in journal order (last-wins, and a
-	 * final NULL root WINS -- an emptied directory pins NULL; its earlier
-	 * roots are stale).  Pass-2's briefs_trie_create_root() uses it to
+	 * from the newest-stamped JRN_INODE_FULL (stamp-wins: a later-but-
+	 * older record cannot replace it; a zero stamp is unversioned and
+	 * always wins, and a final NULL root WINS -- an emptied directory
+	 * pins NULL; its earlier roots are stale).  Pass-2's
+	 * briefs_trie_create_root() uses it to
 	 * ADOPT the pinned page when a re-derivation rebuilds an empty trie:
 	 * claim a free slot on the crash-time page and place the new root
 	 * node there WITHOUT zeroing, so the rebuilt trie lands exactly
@@ -201,14 +203,16 @@ struct briefs_journal {
 
 	/*
 	 * Replay pass-1 map: ino -> that inode's final xattr_offset, taken from
-	 * the last JRN_INODE_FULL for the inode in journal order (last-wins).  Pass-2
-	 * replay_xattr_data() restores a JRN_XATTR_DATA block only when the owning
-	 * inode's final xattr_offset still points at it.  A freed xattr block has a
-	 * later JRN_INODE_FULL clearing xattr_offset to 0, so its stale content
-	 * record is skipped instead of clobbering the block after it was freed and
-	 * reused for another inode's data (the generic/547 deferred-free/reuse
-	 * family -- file data blocks have no replayed content record, but xattr
-	 * blocks uniquely do).  Populated/valid only while in_replay is set.
+	 * the newest-stamped JRN_INODE_FULL (stamp-wins; a zero stamp is
+	 * unversioned and always wins).  Pass-2 restores a JRN_XATTR_DATA
+	 * block only when it belongs to the final chain's live set (the
+	 * next-block walk below), not merely when it is the chain head.  A
+	 * freed xattr block is absent from that set, so its stale content
+	 * record is skipped instead of clobbering the block after it was
+	 * freed and reused for another inode's data (the generic/547
+	 * deferred-free/reuse family -- file data blocks have no replayed
+	 * content record, but xattr blocks uniquely do).  Populated/valid
+	 * only while in_replay is set.
 	 */
 	DECLARE_HASHTABLE(replay_xattr_final, 8);
 
@@ -311,7 +315,7 @@ struct briefs_replay_trie_root {
 
 /*
  * One entry in the replay pin map above: the directory's FINAL
- * dir_trie_root (last-wins, NULL included).  Lives only during replay.
+ * dir_trie_root (stamp-wins, NULL included).  Lives only during replay.
  */
 struct briefs_replay_pin {
 	struct hlist_node node;

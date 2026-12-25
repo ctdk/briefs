@@ -2036,8 +2036,8 @@ static int __briefs_journal_sync_locked(struct briefs_journal *j, bool checkpoin
  * Public entry: take j->write_lock around the sync.  Callers that already
  * hold the lock (the flush inside checkpoint, the fsync/sync_fs paths are the
  * public ones that go through here) call __briefs_journal_sync_locked()
- * directly.  The fsync(2) path (briefs_file.c) and sync_fs(2)/umount path
- * (briefs_super.c) arrive here without any other BrieFS lock held.
+ * directly.  The fsync(2) path (file.c) and sync_fs(2)/umount path
+ * (super.c) arrive here without any other BrieFS lock held.
  *
  * Phase 3a: Before syncing, flush all pending inode snapshots to ensure
  * deferred JRN_INODE_FULL records are written.

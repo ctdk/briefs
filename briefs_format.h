@@ -211,12 +211,6 @@ struct journal_block_header {
 	__le32 reserved;
 };
 
-/* Journal block (one block on disk, includes header + records) */
-struct journal_block {
-	struct journal_block_header header;
-	unsigned char records[];
-};
-
 /* Superblock - block 0, 4096 bytes */
 struct briefs_superblock {
 	__le64 magic;
@@ -332,11 +326,6 @@ struct briefs_disk_extent {
 #define BRIEFS_USER_FLAG_NODUMP    FS_NODUMP_FL    /* 0x00000040 */
 #define BRIEFS_USER_FLAG_NOATIME   FS_NOATIME_FL   /* 0x00000080 */
 #define BRIEFS_USER_FLAG_DIRSYNC   FS_DIRSYNC_FL   /* 0x00010000 */
-
-#define BRIEFS_USER_FLAG_ALL \
-	(BRIEFS_USER_FLAG_SYNC | BRIEFS_USER_FLAG_IMMUTABLE | \
-	 BRIEFS_USER_FLAG_APPEND | BRIEFS_USER_FLAG_NODUMP | \
-	 BRIEFS_USER_FLAG_NOATIME | BRIEFS_USER_FLAG_DIRSYNC)
 
 #define BRIEFS_XFLAG_SUPPORTED \
 	(FS_XFLAG_SYNC | FS_XFLAG_IMMUTABLE | FS_XFLAG_APPEND | \

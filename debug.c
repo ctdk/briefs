@@ -3,12 +3,12 @@
 /*
  * BrieFS observability: per-superblock debugfs tree, the global per-sb list,
  * and the stat-counter helper backing the debugfs "stats" file. The per-sb
- * list is also consumed by briefs_sysfs.c and briefs_proc.c.
+ * list is also consumed by sysfs.c and proc.c.
  *
  * debugfs is gated to mounts that pass -o debug (BRIEFS_MF_DEBUG): only those
  * mounts get a per-sb directory under /sys/kernel/debug/briefs/<s_id>/ and
  * only they pay for the stat-counter increments (briefs_stat_inc is a skipped
- * branch otherwise). Mount-option parsing lives in briefs_super.c; this file
+ * branch otherwise). Mount-option parsing lives in super.c; this file
  * only reports the active options via briefs_show_options().
  */
 

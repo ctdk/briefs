@@ -608,7 +608,7 @@ static int replay_trie_root_add(struct briefs_journal *j, u64 root_ref)
 
 /*
  * Pass-1 helper: record @ino's FINAL dir_trie_root for the pin map
- * (last-wins, NULL included -- an emptied directory pins NULL, and its
+ * (stamp-wins, NULL included -- an emptied directory pins NULL, and its
  * earlier roots are stale).  briefs_trie_create_root() adopts the pinned
  * page when the re-derivation rebuilds an empty trie (see
  * replay_pin_map in briefs_journal.h).
@@ -787,12 +787,13 @@ static int replay_nlink_inc_subdir(struct briefs_journal *j, u64 ino)
  * zeroes the tail [used_size, 4080), and recomputes the block CRC at offset
  * 4080 (the CRC is not carried in the record since it lives beyond used_size).
  *
- * The block is restored ONLY when the owning inode's final xattr_offset (from
- * the pass-1 last-JRN_INODE_FULL map) still equals phys_block.  A freed xattr
- * block has a later JRN_INODE_FULL clearing xattr_offset to 0 (and a
- * JRN_EXTENT_FREE that frees it in pass-1); if it was then reused for another
- * inode's data, replaying the stale content here would clobber that data --
- * the generic/547 deferred-free/reuse family (file data blocks carry no
+ * The block is restored ONLY when it belongs to the owning inode's final
+ * xattr chain: pass-1 builds a live set by walking the final head's
+ * next_block links (replay_xattr_next/replay_xattr_live), and pass-2 checks
+ * membership in that set.  A freed xattr block is absent (the final chain
+ * no longer reaches it); if it was reused for another inode's data,
+ * replaying the stale content here would clobber that data -- the
+ * generic/547 deferred-free/reuse family (file data blocks carry no
  * replayed content record, but xattr blocks uniquely do).  Skipping the
  * restore leaves the reused block's on-disk content intact.
  */
@@ -863,7 +864,7 @@ static int replay_inode_free(struct super_block *sb,
 }
 
 /*
- * Pass-1 records the inode's xattr_offset (last-wins) so pass-2's
+ * Pass-1 records the inode's xattr_offset (stamp-wins) so pass-2's
  * replay_xattr_data() can skip stale content records for freed xattr blocks
  * (generic/547 deferred-free/reuse family).  Pass-2 applies the full inode
  * snapshot.
@@ -895,7 +896,7 @@ static int replay_inode_full_pass(struct super_block *sb,
 	 */
 	ret = replay_trie_root_add(bsi->journal, le64_to_cpu(di->dir_trie_root));
 	/*
-	 * The pin map is last-wins per ino and records NULL finals too: an
+	 * The pin map is stamp-wins per ino and records NULL finals too: an
 	 * emptied directory pins NULL, and adopting its earlier root would aim
 	 * the rebuilt trie at a stale page.
 	 */

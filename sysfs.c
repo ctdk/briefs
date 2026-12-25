@@ -15,13 +15,12 @@
  * group and the kobject before tearing bsi down.
  *
  * Lifecycle note (important): the per-sb kobject is EMBEDDED in bsi, and its
- * ktype release is a no-op. bsi is freed by the fill_super error path (and is,
- * pre-existing-ly, not freed on the unmount path at all); the kobject is only
- * the sysfs registration handle, NOT the owner of bsi's memory. Because bsi is
- * never kfree'd on unmount, the embedded kobject memory stays valid even if a
- * sysfs file descriptor lingers open past unmount — so the no-op release is
- * safe. put_super still does kobject_del first so that in-flight show ops drain
- * (kernfs_deactivate waits) before the existing teardown touches bsi.
+ * ktype release is a no-op because the mount owns bsi's memory, not the
+ * kobject.  put_super does kobject_del first so in-flight show ops drain
+ * (kernfs_deactivate waits) before teardown touches bsi; briefs_kill_sb then
+ * frees bsi after put_super.  (The old comment incorrectly claimed bsi was
+ * never freed on unmount; it is freed on the fill_super error path and in
+ * briefs_kill_sb.)
  */
 
 #include <linux/module.h>
