@@ -9,7 +9,28 @@
 - online resize (offline resize now exists: resize.briefs grows a volume
   and extends its inode map -- the online/mounted variant is the remaining
   TODO)
-- investigate and address issues found in performance testing
+- address the known performance weak spots (from the 2026-09 and
+  2026-12 fio comparison rounds; detail in PERFORMANCE.md -- the
+  2026-12 round validated that the stamp/journal/audit work cost
+  nothing, so these are the honest remaining gaps):
+  - parallel journal scaling: W10 j8 create is ~1.7x ext4 (100 vs 174
+    files/s) and j8 randwrite sits below j4 (2.6k vs 5.6k iops) -- the
+    per-journal write_lock serializes every writer; the deferred
+    journal redesign is the structural fix
+  - directory traversal: W7 traverse is ~7x ext4 (0.63s vs 0.086s over
+    the same tree; improved 3.7x in the 2026-12 round but the gap
+    stands) -- each lookup pays the extent_lock + seqcount + 2-3
+    buffer-cache reads + a linear leaf scan vs ext4's in-memory
+    dentry cache; a leaf binary search is a freebie at the next btree
+    touch, a dentry/trie cache would be the bigger win
+  - untar/create rate: W7 untar is ~32% of ext4 (14.9k vs 46.6k
+    files/s, +54% in the 2026-12 round but still 3x behind) --
+    create-path work remains
+  - fsck throughput: the 2026-12 code audit documented fsck walking
+    extent trees up to 3x per run, the orphan scan doing one 4-byte
+    read per block across the whole data region, and allocator pools
+    being re-read several times per pass -- these fsck performance
+    items were identified but deliberately deferred
 - bare metal testing
 - large volume testing
 - identify more sysfs/debugfs/procfs variables worth exporting
