@@ -9,6 +9,53 @@ says nothing about bare-metal performance.
 
 ## Round record
 
+**Full round 2026-12-25 (`run-20261225-194149`, ~16.5h, fresh perf VM):**
+the first full re-measure since 2026-09-29 — and the first since the
+snapshot_seq stamp, the generic/455 journal fixes, the resize mount
+gates, and the entire 2026-12 code-audit + cleanup campaign shipped.
+Module `01c96f8` (= code-identical `master`); kernel **6.12.122** (the
+09-29 round ran 6.12.107 — the perf VM was recreated fresh and moved
+to the current stock kernel; one kernel for all six filesystems
+either way).
+
+Reading this round: nearly every **fio** delta vs 09-29 moves in
+lockstep with ext4 — the control moved too (randread -27–30% both,
+randwrite +16% both, fdatasync -13% both, io_uring +22–27% both) —
+so those are the new VM/kernel, not code.  What matters is the
+ext4-relative position, which held or improved everywhere:
+
+* **fsync parity held through the stamp + 455 changes.** W5a
+  fdatasync-4k: 71 iops vs ext4's 87 = **0.82x** (09-29: 81/100 =
+  0.81x).  The snapshot stamp and the journal rework cost nothing
+  measurable on the fsync shapes.
+* **io_uring qd64 DIO is now ahead of ext4**: 220,183 vs 214,321
+  iops (**1.03x**; 09-29: 173k/175k = 0.99x).  Both gained ~25% on
+  the newer kernel.
+* **Rand-read parity held**: W3a 7,377 vs ext4 7,380 (**1.00x**);
+  W3b 0.95x; W9a mmap 0.99x.  Absolute numbers fell ~29% for BOTH
+  filesystems on 6.12.122.
+* **Append-log still wins, narrower**: W8 5,641 vs ext4 3,781 =
+  **1.49x** (09-29: 1.70x — ext4's own number moved -16%).
+* **Metadata shapes improved beyond ext4's movement** — these are
+  briefs-side gains, not environment: W7 traverse **0.633s vs
+  2.328s** (3.7x faster than 09-29, spread 0.002s; ext4 flat at
+  0.086s); W7 untar **14,887 files/s vs 9,687** (+54%; ext4 +25%);
+  W7 rm 3.74s vs 5.90s; W10 j4 create 92 files/s is at ext4 parity
+  (89).  Parallel j-scaling remains briefs' honest gap: j8 create 100
+  vs ext4's 174, and W10 randwrite j8 (2,583 iops) still sits below
+  j4 (5,561) — the per-journal write_lock serialization the
+  write-perf campaign predicted is unchanged (09-29: 2,044 below
+  3,966; same shape).
+* **W6 sync-create still wins the journaled pack**: 69 files/s vs
+  ext4's 40 (1.7x).
+
+Zero failed/timed-out fio invocations; no BrieFS dmesg splats (the
+round's dmesg-start/dmesg-end are archived with the results).
+Environment snapshot, raw fio JSONs, and per-workload medians are
+archived in `briefs-notes/run-20261225-194149/` on the host
+(copied from the VM's `/xfstests/perf-results` NFS share).
+
+**Targeted re-measures (2026-11), after the round below:**
 **Targeted re-measures (2026-11), after the round below:**
 
 * **Random 4k reads are no longer a weak point.**  The ~65%-of-ext4
